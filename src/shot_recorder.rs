@@ -61,10 +61,7 @@ impl ShotRecord {
             .map(|p| p.pressure_bar)
             .filter(|v| v.is_finite())
             .collect();
-        let max_pressure_bar = pressures
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
+        let max_pressure_bar = pressures.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let max_pressure_bar = if max_pressure_bar.is_finite() {
             max_pressure_bar
         } else {
@@ -519,7 +516,6 @@ mod tests {
         rec.update(&make_snap_at_temp(8.0, 70.0), 0);
         assert!(rec.is_active(), "should start at exactly 70 °C");
     }
-
 
     #[test]
     fn idle_below_threshold_stays_idle() {

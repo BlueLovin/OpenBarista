@@ -96,7 +96,7 @@ pub fn captive_static(path: &str) -> Option<StaticAsset> {
         #[cfg(ota_enabled)]
         "/upload.css" => Some(upload_css()),
         #[cfg(ota_enabled)]
-        "/upload.js"  => Some(upload_js()),
+        "/upload.js" => Some(upload_js()),
         _ => None,
     }
 }

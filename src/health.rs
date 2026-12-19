@@ -78,11 +78,16 @@ pub fn start_monitor() {
                 continue;
             }
             if stale_for() > HANG_TIMEOUT {
-                crate::crash_log::record(&format!(
+                // Non-blocking record/flush: if the main loop is stuck while
+                // holding the ring lock, a blocking call would hang this
+                // monitor too and the device would never restart itself —
+                // exactly the "have to unplug it" failure this watchdog
+                // exists to prevent. A lost log line is acceptable.
+                crate::crash_log::try_record(&format!(
                     "health: main loop stalled for {}s, restarting",
                     stale_for().as_secs()
                 ));
-                crate::crash_log::flush();
+                crate::crash_log::try_flush();
                 println!("[health] main loop stalled, restarting");
                 restart_device();
             }

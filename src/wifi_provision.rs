@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use std::{
     io::ErrorKind,
     net::{Ipv4Addr as StdIpv4Addr, UdpSocket},
@@ -69,7 +69,10 @@ const CAPTIVE_PATHS: &[&str] = &[
     "/redirect",
 ];
 
-pub(crate) fn response_headers<'a>(content_type: &'a str, cache_control: &'a str) -> [(&'a str, &'a str); 7] {
+pub(crate) fn response_headers<'a>(
+    content_type: &'a str,
+    cache_control: &'a str,
+) -> [(&'a str, &'a str); 7] {
     [
         ("Content-Type", content_type),
         ("Cache-Control", cache_control),
@@ -546,7 +549,7 @@ where
                 &ip_addr,
                 telemetry,
                 nvs_for_station_server,
-                wifi,
+                Some(wifi),
                 temperature_offset_c.clone(),
                 scale_runtime.clone(),
                 shot_store,
@@ -955,11 +958,13 @@ fn run_captive_portal(
     }
 }
 
+/// `_wifi` keeps the Wi-Fi stack alive on the hardware path; `None` on the
+/// QEMU path (Ethernet, no Wi-Fi stack to hold).
 pub fn start_station_http_server(
     ip_addr: &str,
     telemetry: SharedTelemetry,
     nvs_partition: EspDefaultNvsPartition,
-    _wifi: Arc<Mutex<BlockingWifi<EspWifi<'static>>>>,
+    _wifi: Option<Arc<Mutex<BlockingWifi<EspWifi<'static>>>>>,
     temperature_offset_c: Arc<Mutex<f32>>,
     scale_runtime: Arc<ScaleRuntime>,
     shot_store: SharedShotStore,
@@ -1074,9 +1079,7 @@ pub fn start_station_http_server(
     // Raw core dump from the last panic (ELF format), for use with
     // `espcoredump` / gdb. Streams in chunks; 404 when none is stored.
     server.fn_handler("/api/coredump", Method::Get, move |req| {
-        use esp_idf_svc::partition::{
-            EspDataPartitionSubtype, EspPartition, EspPartitionType,
-        };
+        use esp_idf_svc::partition::{EspDataPartitionSubtype, EspPartition, EspPartitionType};
 
         let dump_size = coredump_size();
         if dump_size == 0 {
@@ -1132,7 +1135,10 @@ pub fn start_station_http_server(
         let (status, payload) = if erased {
             (200, "{\"ok\":true,\"message\":\"Core dump erased\"}")
         } else {
-            (500, "{\"ok\":false,\"error\":\"Failed to erase core dump\"}")
+            (
+                500,
+                "{\"ok\":false,\"error\":\"Failed to erase core dump\"}",
+            )
         };
         req.into_response(status, Some(if erased { "OK" } else { "Error" }), &headers)?
             .write_all(payload.as_bytes())?;
@@ -1336,16 +1342,10 @@ pub fn start_station_http_server(
         let (status_code, reason_phrase, payload) = match action.as_str() {
             "start" => {
                 // Manually start a shot regardless of current pressure.
-                // Clamp to 0 if SNTP hasn't synced yet — before sync the ESP32
-                // clock returns uptime seconds which look like 1970 dates in the UI.
-                // 1_577_836_800 = 2020-01-01T00:00:00Z (minimum plausible timestamp).
-                let unix_ts = {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    if ts < 1_577_836_800 { 0 } else { ts }
-                };
+                // util::unix_timestamp clamps to 0 if SNTP hasn't synced yet —
+                // before sync the ESP32 clock returns uptime seconds which
+                // look like 1970 dates in the UI.
+                let unix_ts = openbarista::util::unix_timestamp();
                 // Hold the recorder lock only long enough to call force_start,
                 // then release it before issuing the BLE command.  The 50 ms
                 // sensor loop shares this mutex, so keeping it locked across a
@@ -1357,8 +1357,8 @@ pub fn start_station_http_server(
                     let mut rec = lock_or_recover(&shots_post_recorder);
                     let was_active = rec.is_active();
                     rec.force_start(unix_ts);
-                    let needs = !was_active
-                        && shots_post_scale.snapshot().supports_manual_brew_start;
+                    let needs =
+                        !was_active && shots_post_scale.snapshot().supports_manual_brew_start;
                     (was_active, needs)
                 };
                 // Recorder lock is released — safe to call BLE now.
@@ -1404,14 +1404,17 @@ pub fn start_station_http_server(
                         return Ok::<_, anyhow::Error>(());
                     }
                 };
-                match { let mut store = lock_or_recover(&shots_post_store); store.delete_shot(id) } {
-                        Ok(true) => (200, Some("OK"), action_result_json(true, "Shot deleted.")),
-                        Ok(false) => (
-                            404,
-                            Some("Not Found"),
-                            action_result_json(false, "Shot not found."),
-                        ),
-                        Err(e) => (400, None, action_result_json(false, &e.to_string())),
+                match {
+                    let mut store = lock_or_recover(&shots_post_store);
+                    store.delete_shot(id)
+                } {
+                    Ok(true) => (200, Some("OK"), action_result_json(true, "Shot deleted.")),
+                    Ok(false) => (
+                        404,
+                        Some("Not Found"),
+                        action_result_json(false, "Shot not found."),
+                    ),
+                    Err(e) => (400, None, action_result_json(false, &e.to_string())),
                 }
             }
             _ => (
@@ -1746,8 +1749,7 @@ fn telemetry_json(
 fn coredump_size() -> usize {
     let mut addr: usize = 0;
     let mut size: usize = 0;
-    let result =
-        unsafe { esp_idf_svc::sys::esp_core_dump_image_get(&mut addr, &mut size) };
+    let result = unsafe { esp_idf_svc::sys::esp_core_dump_image_get(&mut addr, &mut size) };
     if result == esp_idf_svc::sys::ESP_OK {
         size
     } else {
@@ -1850,7 +1852,6 @@ fn sanitize_telemetry_value(value: f32) -> f32 {
         0.0
     }
 }
-
 
 fn create_softap_netif(ap_gateway: Ipv4Addr) -> Result<EspNetif> {
     let mut ap_netif_conf = NetifConfiguration::wifi_default_router();

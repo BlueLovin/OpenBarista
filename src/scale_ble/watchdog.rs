@@ -59,9 +59,7 @@ impl Drop for WatchdogHandle {
 /// The thread blocks on the channel until armed, then counts down. If `Done`
 /// isn't received before the timeout expires, it forcibly cancels the BLE
 /// connection and signals the abort.
-pub fn spawn(
-    timeout_ms: u32,
-) -> WatchdogHandle {
+pub fn spawn(timeout_ms: u32) -> WatchdogHandle {
     let (tx, rx): (Sender<WatchdogMsg>, Receiver<WatchdogMsg>) = mpsc::channel();
     let abort_signal = std::sync::Arc::new(Signal::<EspRawMutex, ()>::new());
     let wd_signal = abort_signal.clone();

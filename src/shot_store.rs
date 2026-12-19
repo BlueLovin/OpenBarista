@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 
 use crate::shot_recorder::{ShotRecord, ShotSummary, MAX_SHOT_POINTS};
 
@@ -61,7 +61,9 @@ fn encode_shot(shot: &ShotRecord) -> Vec<u8> {
         let time_ms = p.time_ms.min(u16::MAX as u32) as u16;
         let pressure = ((p.pressure_bar * 100.0).round().clamp(0.0, 65535.0)) as u16;
         let temperature = ((p.temperature_c * 10.0).round().clamp(0.0, 65535.0)) as u16;
-        let weight = ((p.weight_g * 10.0).round().clamp(i16::MIN as f32, i16::MAX as f32)) as i16;
+        let weight = ((p.weight_g * 10.0)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32)) as i16;
         let flow = ((p.flow_gps * 100.0).round().clamp(0.0, 65535.0)) as u16;
 
         buf[off..off + 2].copy_from_slice(&time_ms.to_le_bytes());
@@ -98,10 +100,8 @@ fn decode_shot(buf: &[u8]) -> Option<ShotRecord> {
             u16::from_le_bytes(buf[off + 2..off + 4].try_into().ok()?) as f32 / 100.0;
         let temperature_c =
             u16::from_le_bytes(buf[off + 4..off + 6].try_into().ok()?) as f32 / 10.0;
-        let weight_g =
-            i16::from_le_bytes(buf[off + 6..off + 8].try_into().ok()?) as f32 / 10.0;
-        let flow_gps =
-            u16::from_le_bytes(buf[off + 8..off + 10].try_into().ok()?) as f32 / 100.0;
+        let weight_g = i16::from_le_bytes(buf[off + 6..off + 8].try_into().ok()?) as f32 / 10.0;
+        let flow_gps = u16::from_le_bytes(buf[off + 8..off + 10].try_into().ok()?) as f32 / 100.0;
 
         points.push(crate::shot_recorder::ShotPoint {
             time_ms,
@@ -182,9 +182,7 @@ impl NvsShotStore {
             .unwrap_or(1)
             .max(1);
 
-        println!(
-            "[shots] NvsShotStore loaded: head={head}, count={count}, next_id={next_id}"
-        );
+        println!("[shots] NvsShotStore loaded: head={head}, count={count}, next_id={next_id}");
 
         Ok(Self {
             nvs_partition,
@@ -308,7 +306,6 @@ impl ShotStore for NvsShotStore {
         Ok(false)
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Tests (host-side, no ESP-IDF required)

@@ -18,15 +18,15 @@
 //! - `bootcnt` — u32 boot counter (little endian blob)
 //! - `l0..l63` — ring slots, each blob = `[u64 seq][bytes...]`
 //! - `lseq`    — u64 head seq, read back at init so sequences continue
-//!               monotonically across reboots (not just informational)
+//!   monotonically across reboots (not just informational)
 //!
 //! The ring logic is plain Rust and unit-tested on the host; all ESP-IDF /
 //! NVS specifics are behind `#[cfg(target_arch = "xtensa")]`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
 #[cfg(target_arch = "xtensa")]
 use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard};
 
 /// Number of ring slots persisted to NVS.
 pub const RING_SLOTS: usize = 64;
@@ -83,11 +83,30 @@ fn truncate(line: &str) -> String {
 
 /// Appends a line to the in-RAM event ring (not yet persisted).
 pub fn record(line: &str) {
-    let line = truncate(line);
-    let mut ring = ring();
+    push_entry(&mut ring(), &truncate(line));
+}
+
+/// Non-blocking append for contexts that must never block on the ring lock:
+/// the panic hook and the hang monitor's restart path. If the lock is held —
+/// e.g. the panicking thread itself holds it, or a deadlocked thread does —
+/// the line is dropped instead of deadlocking, because a lost log line is far
+/// better than a panic hook that never returns.
+///
+/// Returns `false` when the line was not recorded.
+pub fn try_record(line: &str) -> bool {
+    match RING.try_lock() {
+        Ok(mut ring) => {
+            push_entry(&mut ring, &truncate(line));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn push_entry(ring: &mut RingState, line: &str) {
     let seq = ring.next_seq;
     ring.next_seq += 1;
-    ring.entries.push((seq, line));
+    ring.entries.push((seq, line.to_string()));
     let overflow = ring.entries.len().saturating_sub(RING_SLOTS);
     if overflow > 0 {
         ring.entries.drain(..overflow);
@@ -127,9 +146,14 @@ pub fn persisted_entries() -> Vec<(u64, String)> {
 #[cfg(target_arch = "xtensa")]
 pub fn all_entries() -> Vec<(u64, String)> {
     let mut merged = persisted_entries();
-    let persisted_max = merged.last().map(|(seq, _)| *seq).unwrap_or(0);
+    // RAM entries are already-visible iff their seq is above everything
+    // persisted. When nothing is persisted (fresh partition, or the RAM-only
+    // fallback when the crashlog partition is missing), every RAM entry is
+    // new and must be included — otherwise the very first boot record
+    // (seq 0) would be filtered out by the strict `>` below.
+    let persisted_max = merged.last().map(|(seq, _)| *seq);
     for (seq, line) in ram_entries() {
-        if seq > persisted_max {
+        if persisted_max.map_or(true, |max| seq > max) {
             merged.push((seq, line));
         }
     }
@@ -158,14 +182,40 @@ fn unflushed_entries(state: &RingState) -> Vec<(u64, String)> {
 /// flash and fragment the partition for no benefit).
 #[cfg(target_arch = "xtensa")]
 pub fn flush() {
-    let Some(nvs) = open_nvs() else { return };
-    let mut ring = ring();
-    // Snapshot the pending entries while holding the lock, so the watermark
-    // update below can never mark an entry flushed that wasn't written.
-    let pending = unflushed_entries(&ring);
-    if pending.is_empty() {
-        return;
+    flush_with(|| ring());
+}
+
+/// Non-blocking flush for the panic hook / hang-monitor restart path: if the
+/// ring lock is unavailable (the very situation that precedes a reboot),
+/// skip persistence instead of deadlocking and losing the reboot reason.
+/// Returns `false` when the flush was skipped.
+#[cfg(target_arch = "xtensa")]
+pub fn try_flush() -> bool {
+    match RING.try_lock() {
+        Ok(guard) => {
+            flush_with(|| guard);
+            true
+        }
+        Err(_) => false,
     }
+}
+
+/// NVS write core. The ring lock is only held for the (fast) snapshot, NOT
+/// during the NVS writes themselves: NVS I/O is slow, and any logging it
+/// triggers (e.g. `EspNvs` drops) would otherwise try to re-lock the ring
+/// mutex from the same thread and hang the device.
+#[cfg(target_arch = "xtensa")]
+fn flush_with<G: std::ops::DerefMut<Target = RingState>>(guard_fn: impl FnOnce() -> G) {
+    let Some(nvs) = open_nvs() else { return };
+    // Snapshot the pending entries and head under the lock, then release it.
+    let (pending, head) = {
+        let mut ring = guard_fn();
+        let pending = unflushed_entries(&ring);
+        if pending.is_empty() {
+            return;
+        }
+        (pending, ring.next_seq)
+    };
     // Write the head sequence FIRST. If power is lost between the head and
     // the entry writes, the next boot only loses the entries that hadn't
     // been written yet (inherent). Writing it *last* instead would leave a
@@ -173,7 +223,7 @@ pub fn flush() {
     // are already persisted, and the `seq > persisted_max` merge in
     // [`all_entries`] would hide the new boot's early lines until the
     // sequence caught up.
-    if let Err(err) = nvs.set_blob(KEY_HEAD_SEQ, &ring.next_seq.to_le_bytes()) {
+    if let Err(err) = nvs.set_blob(KEY_HEAD_SEQ, &head.to_le_bytes()) {
         println!("[crashlog] NVS head write failed: {err:?}");
         return;
     }
@@ -185,19 +235,41 @@ pub fn flush() {
         if let Err(err) = nvs.set_blob(&key, &blob) {
             // Never panic from the logging path. The head is already
             // advanced, so the affected entries are lost across a reboot;
-            // flushed_seq is deliberately NOT updated, so they stay pending
+            // flushed_seq is deliberately NOT advanced, so they stay pending
             // and are retried if this boot survives.
             println!("[crashlog] NVS write failed: {err:?}");
             return;
         }
     }
+    // Advance the watermark only past what was actually written (not to
+    // `next_seq`, which may have moved while the lock was released).
+    let last_written = pending.last().map(|(seq, _)| *seq).unwrap_or(0) + 1;
+    let mut ring = ring();
+    if ring.flushed_seq < last_written {
+        ring.flushed_seq = last_written;
+    }
+}
+
+/// Host test flush: everything in the ring counts as persisted.
+#[cfg(not(target_arch = "xtensa"))]
+fn flush_locked(ring: &mut RingState) {
     ring.flushed_seq = ring.next_seq;
 }
 
 #[cfg(not(target_arch = "xtensa"))]
 pub fn flush() {
-    let mut ring = ring();
-    ring.flushed_seq = ring.next_seq;
+    flush_locked(&mut ring());
+}
+
+#[cfg(not(target_arch = "xtensa"))]
+pub fn try_flush() -> bool {
+    match RING.try_lock() {
+        Ok(mut ring) => {
+            flush_locked(&mut ring);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Throttled flush: persists at most once every [`FLUSH_INTERVAL`], meant to
@@ -234,7 +306,7 @@ pub fn boot_count() -> u32 {
 pub fn reset_reason_label() -> &'static str {
     #[cfg(target_arch = "xtensa")]
     {
-        use esp_idf_svc::sys as sys;
+        use esp_idf_svc::sys;
         let reason = unsafe { sys::esp_reset_reason() };
         match reason {
             sys::esp_reset_reason_t_ESP_RST_POWERON => "power-on",
@@ -283,10 +355,7 @@ fn persisted_head_seq() -> u64 {
 }
 
 #[cfg(target_arch = "xtensa")]
-pub fn init(
-    nvs_partition: Option<esp_idf_svc::nvs::EspCustomNvsPartition>,
-    build_id: &str,
-) {
+pub fn init(nvs_partition: Option<esp_idf_svc::nvs::EspCustomNvsPartition>, build_id: &str) {
     if nvs_partition.is_none() {
         println!(
             "[crashlog] 'crashlog' NVS partition not found — crash log will be RAM-only \
@@ -296,6 +365,21 @@ pub fn init(
     if XTENSA_NVS_PARTITION.set(nvs_partition).is_err() {
         println!("[crashlog] already initialized");
     }
+    // One long-lived namespace handle (see XTENSA_NVS doc above).
+    let _ = XTENSA_NVS.set(
+        XTENSA_NVS_PARTITION
+            .get()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|part| {
+                match esp_idf_svc::nvs::EspNvs::new(part.clone(), NVS_NAMESPACE, true) {
+                    Ok(nvs) => Some(nvs),
+                    Err(err) => {
+                        println!("[crashlog] failed to open NVS namespace: {err:?}");
+                        None
+                    }
+                }
+            }),
+    );
     // Continue the sequence where the previous boot left off, *before*
     // recording this boot's entry.
     {
@@ -319,7 +403,10 @@ pub fn init(
 /// Host test no-op.
 #[cfg(not(target_arch = "xtensa"))]
 pub fn init(_nvs: Option<()>, build_id: &str) {
-    record(&format!("boot reset={} fw={build_id}", reset_reason_label()));
+    record(&format!(
+        "boot reset={} fw={build_id}",
+        reset_reason_label()
+    ));
     flush();
 }
 
@@ -348,7 +435,19 @@ impl log::Log for TeeLogger {
             entry.args()
         );
         println!("{line}");
-        record(&line);
+        // Only *our own* log records go into the ring. Third-party INFO
+        // chatter (esp-idf-svc handler registration, NVS handle drops, ...)
+        // would flood the 64-slot ring and turn each periodic flush into a
+        // long burst of flash writes — pointless wear, and on QEMU long flash
+        // windows race the emulated Ethernet interrupt path.
+        if entry.target().starts_with("esp_idf_svc") {
+            return;
+        }
+        // Non-blocking on purpose: logging happens from arbitrary contexts,
+        // including nested logging (e.g. NVS handle drops logging from inside
+        // flush code paths). A blocking record() there re-locks the ring
+        // mutex from the same thread and hangs the whole device.
+        try_record(&line);
     }
 
     fn flush(&self) {}
@@ -374,8 +473,13 @@ pub fn install_panic_hook() {
             .unwrap_or_default();
         let line = format!("PANIC thread={name}: {msg}{location}");
         println!("[crashlog] panic persisted: {msg}{location}");
-        record(&line);
-        flush();
+        // Non-blocking on purpose: if the panicking thread held the ring lock
+        // when it panicked, a blocking record()/flush() here would re-lock a
+        // non-reentrant mutex from the same thread and deadlock before the
+        // ESP-IDF panic handler could run. Losing this line is acceptable;
+        // hanging here is not.
+        try_record(&line);
+        try_flush();
     }));
 }
 
@@ -385,16 +489,20 @@ pub fn install_panic_hook() {
 static XTENSA_NVS_PARTITION: OnceLock<Option<esp_idf_svc::nvs::EspCustomNvsPartition>> =
     OnceLock::new();
 
+/// Single long-lived NVS handle, initialized once by [`init`].
+///
+/// Deliberately never dropped: `EspNvs::drop` logs `info!("EspNvs dropped")`,
+/// and a fresh handle per operation would spam the ring (each drop-log line
+/// becomes a new pending entry, which triggers another flush, which drops
+/// another handle...) and churn flash. A singleton makes the drop log a
+/// one-shot at init.
 #[cfg(target_arch = "xtensa")]
-fn open_nvs() -> Option<esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsCustom>> {
-    let part = XTENSA_NVS_PARTITION.get().and_then(|opt| opt.as_ref())?;
-    match esp_idf_svc::nvs::EspNvs::new(part.clone(), NVS_NAMESPACE, true) {
-        Ok(nvs) => Some(nvs),
-        Err(err) => {
-            println!("[crashlog] failed to open NVS namespace: {err:?}");
-            None
-        }
-    }
+static XTENSA_NVS: OnceLock<Option<esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsCustom>>> =
+    OnceLock::new();
+
+#[cfg(target_arch = "xtensa")]
+fn open_nvs() -> Option<&'static esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsCustom>> {
+    XTENSA_NVS.get().and_then(|opt| opt.as_ref())
 }
 
 #[cfg(test)]
@@ -409,7 +517,10 @@ mod tests {
         }
         assert_eq!(state.entries.len(), RING_SLOTS);
         assert_eq!(state.entries.first().unwrap().1, "line 10");
-        assert_eq!(state.entries.last().unwrap().1, format!("line {}", RING_SLOTS + 9));
+        assert_eq!(
+            state.entries.last().unwrap().1,
+            format!("line {}", RING_SLOTS + 9)
+        );
         // Sequences stay monotonically increasing.
         for pair in state.entries.windows(2) {
             assert!(pair[0].0 < pair[1].0);
@@ -477,5 +588,28 @@ mod tests {
             assert!(*seq > persisted_max - 1);
         }
         assert_eq!(unflushed_seqs_of(&state), vec![40]);
+    }
+
+    // Serializes ring-touching tests: RING is a process-wide static shared by
+    // parallel test threads, and try_* variants must see it unlocked.
+    static TEST_RING: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn try_record_appends_when_lock_free() {
+        let _guard = TEST_RING.lock().unwrap_or_else(|p| p.into_inner());
+        // The lock is free here, so try_record must behave like record().
+        assert!(try_record("try entry"));
+        let entries = ram_entries();
+        assert_eq!(entries.last().unwrap().1, "try entry");
+    }
+
+    #[test]
+    fn try_flush_marks_entries_persisted_when_lock_free() {
+        let _guard = TEST_RING.lock().unwrap_or_else(|p| p.into_inner());
+        try_record("flush me");
+        assert!(try_flush());
+        // After a successful flush nothing is pending, so a second try_flush
+        // still succeeds but is a no-op.
+        assert!(try_flush());
     }
 }

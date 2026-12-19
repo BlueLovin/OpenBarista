@@ -92,10 +92,11 @@ mod imp {
         pub fn finish(mut self) -> anyhow::Result<usize> {
             sys::esp!(unsafe { sys::esp_ota_end(self.handle) })
                 .map_err(|e| anyhow::anyhow!("Firmware image validation failed: {e}"))?;
+            // The handle was consumed by esp_ota_end; clear it so a failure
+            // below (or a later Drop) can't abort an already-consumed handle.
+            self.handle = 0;
             sys::esp!(unsafe { sys::esp_ota_set_boot_partition(self.partition) })
                 .map_err(|e| anyhow::anyhow!("Failed to select new slot for boot: {e}"))?;
-            // The handle was consumed by esp_ota_end; skip abort on drop.
-            self.handle = 0;
             Ok(self.written)
         }
 
@@ -160,6 +161,7 @@ mod imp {
         pub fn abort(&mut self) {}
     }
 
+    #[allow(clippy::result_unit_err)]
     pub fn mark_running_slot_valid() -> Result<(), ()> {
         Ok(())
     }

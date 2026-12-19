@@ -43,6 +43,12 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../../../../../partitions_two_ota.csv
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 
+# --- Ethernet ----------------------------------------------------------------
+# QEMU support: the Espressif QEMU fork emulates the OpenCores Ethernet MAC
+# (openeth). Enabling this always is harmless on real hardware — the driver is
+# only instantiated by the cfg(qemu) boot path (CFG_QEMU=1).
+CONFIG_ETH_USE_OPENETH=y
+
 # --- OTA rollback ------------------------------------------------------------
 # After an OTA update the new image boots in "pending verify" state. If it
 # crashes or hangs before the app confirms itself healthy (see src/health.rs),
@@ -58,6 +64,10 @@ CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
 # --- FreeRTOS ----------------------------------------------------------------
 # Increase the main task stack to accommodate provisioning + WiFi stack activity.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+# NOTE: the QEMU build additionally runs unicore (CONFIG_FREERTOS_UNICORE=y,
+# passed as an extra sdkconfig option by scripts/qemu.sh) because the
+# emulator's dual-core interrupt model is imperfect (IDLE-task starvation and
+# flash-op races with the emulated Ethernet MAC). Hardware builds keep both cores.
 
 # --- Logging -----------------------------------------------------------------
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y

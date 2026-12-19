@@ -28,6 +28,16 @@ fn main() {
     // Declare cfg for ota_enabled so rustc doesn't warn
     println!("cargo:rustc-check-cfg=cfg(ota_enabled)");
 
+    // QEMU mode: build for the Espressif QEMU fork (Ethernet emulation via
+    // openeth instead of Wi-Fi, synthetic sensors). Drives scripts/qemu.sh
+    // and scripts/verify_qemu.sh.
+    println!("cargo:rerun-if-env-changed=CFG_QEMU");
+    match std::env::var("CFG_QEMU").as_deref() {
+        Ok("0") | Ok("false") | Ok("off") | Ok("") | Err(_) => {}
+        Ok(_) => println!("cargo:rustc-cfg=qemu"),
+    }
+    println!("cargo:rustc-check-cfg=cfg(qemu)");
+
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-changed=.git/HEAD");
     // HEAD alone only changes on branch switches; also watch the ref file it
