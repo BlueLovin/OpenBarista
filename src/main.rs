@@ -256,6 +256,12 @@ fn run_hardware(
     temperature_sensor.set_calibration_offset_c(applied_temperature_offset_c);
     println!("[temp] Applied calibration offset: {applied_temperature_offset_c:.3} C");
 
+    // Wall-clock measurement of the true sensor-update period. The shot
+    // recorder credits real elapsed time instead of assuming the nominal
+    // 50 ms cadence, so recorded shot durations match wall-clock time even
+    // when an iteration runs long (sensor reads, logging, etc.).
+    let mut last_update = std::time::Instant::now();
+
     loop {
         let configured_temperature_offset_c = wifi_runtime.temperature_offset_c();
         if (configured_temperature_offset_c - applied_temperature_offset_c).abs() > 1e-6 {
@@ -272,7 +278,10 @@ fn run_hardware(
         let snapshot = telemetry.snapshot();
         let unix_ts = openbarista::util::unix_timestamp();
 
-        if let Some(shot) = lock_or_recover(&shot_recorder).update(&snapshot, unix_ts) {
+        let now = std::time::Instant::now();
+        let elapsed_ms = now.duration_since(last_update).as_millis() as u32;
+        last_update = now;
+        if let Some(shot) = lock_or_recover(&shot_recorder).update(&snapshot, unix_ts, elapsed_ms) {
             if let Err(e) = lock_or_recover(&shot_store).save(shot) {
                 println!("[shots] Failed to save shot: {e:#}");
             }

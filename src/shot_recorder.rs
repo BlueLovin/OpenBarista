@@ -15,19 +15,26 @@ pub const SHOT_START_PRESSURE_BAR: f32 = 0.5;
 /// Below this the machine is too cold to be pulling espresso.
 pub const SHOT_START_TEMPERATURE_C: f32 = 70.0;
 
-/// Number of 50 ms ticks below threshold before a shot is finalised.
-/// 40 ticks × 50 ms = 2 s debounce.
-const SHOT_END_DEBOUNCE_TICKS: u32 = 40;
+/// A shot is finalised after this much time below the start threshold.
+const SHOT_END_DEBOUNCE_MS: u32 = 2_000;
 
-/// Length of the pre-shot ring buffer (50 ms ticks).
-/// 60 ticks × 50 ms = 3 s of pre-shot history.
+/// Length of the pre-shot ring buffer (one entry per main-loop update).
+/// At the intended 50 ms cadence this is 3 s of pre-shot history.
 const PRE_SHOT_BUFFER_LEN: usize = 60;
 
-/// Record one data point every N ticks. 5 × 50 ms = 250 ms per point.
-const RECORD_INTERVAL_TICKS: u32 = 5;
+/// Record one data point at least this often.
+const RECORD_INTERVAL_MS: u32 = 250;
 
-/// Maximum number of points stored per shot. 200 × 250 ms = 50 s.
+/// Decimation factor for pre-shot ring entries. At the intended 50 ms loop
+/// cadence this yields one pre-shot point per RECORD_INTERVAL_MS.
+const RECORD_DECIMATION: usize = 5;
+
+/// Maximum number of points stored per shot (200 × 250 ms = 50 s).
 pub const MAX_SHOT_POINTS: usize = 200;
+
+/// Upper bound credited to a single update. Protects the timeline from a
+/// huge jump after a long stall (e.g. an OTA flash blocking the loop).
+const MAX_UPDATE_STEP_MS: u32 = 1_000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -133,16 +140,15 @@ enum RecorderState {
     Cooldown,
     Recording {
         points: Vec<ShotPoint>,
-        tick_count: u32,
-        record_ticker: u32,
-        start_unix_ts: u64,
-        shot_id: u32,
-    },
-    Debouncing {
-        points: Vec<ShotPoint>,
-        tick_count: u32,
-        record_ticker: u32,
-        debounce_ticks: u32,
+        /// Recorder-clock time of the timeline origin (the oldest kept
+        /// pre-shot sample). Point `time_ms` values are relative to this.
+        origin_ms: u64,
+        /// Recorder-clock time the most recent point was recorded at.
+        last_point_ms: u64,
+        /// Recorder-clock time the signal first dropped below the auto-stop
+        /// threshold. `None` while above threshold. The shot is finalised
+        /// once the signal has been below for `SHOT_END_DEBOUNCE_MS`.
+        below_since_ms: Option<u64>,
         start_unix_ts: u64,
         shot_id: u32,
     },
@@ -153,9 +159,16 @@ enum RecorderState {
 // ---------------------------------------------------------------------------
 
 pub struct ShotRecorder {
-    pre_buf: Vec<TelemetrySnapshot>,
+    /// Ring of (recorder-clock capture time, snapshot), oldest-first when
+    /// full. Storing wall-clock capture times (instead of assuming a fixed
+    /// 50 ms tick) keeps shot timing honest even when the main loop runs
+    /// slower than intended.
+    pre_buf: Vec<(u64, TelemetrySnapshot)>,
     pre_buf_pos: usize,
     pre_buf_filled: usize,
+    /// Monotonic recorder clock, advanced by the measured elapsed time of
+    /// each `update()` call.
+    now_ms: u64,
     state: RecorderState,
     next_id: u32,
 }
@@ -177,21 +190,37 @@ impl ShotRecorder {
             recording_active: false,
         };
         Self {
-            pre_buf: vec![empty; PRE_SHOT_BUFFER_LEN],
+            pre_buf: vec![(0, empty); PRE_SHOT_BUFFER_LEN],
             pre_buf_pos: 0,
             pre_buf_filled: 0,
+            now_ms: 0,
             state: RecorderState::Idle,
             next_id: 1,
         }
     }
 
-    /// Called from the main loop every 50 ms.
+    /// Called from the main loop after each sensor sample.
+    ///
+    /// `elapsed_ms` is the real time since the previous `update()` call; the
+    /// recorder accumulates it into an internal clock instead of assuming a
+    /// fixed tick, so recorded shot durations match wall-clock time even when
+    /// the loop runs slower than its intended 50 ms cadence.
     ///
     /// Returns `Some(ShotRecord)` when a shot has been fully captured and is
     /// ready to be saved. Returns `None` in all other cases.
-    pub fn update(&mut self, snap: &TelemetrySnapshot, unix_timestamp: u64) -> Option<ShotRecord> {
+    pub fn update(
+        &mut self,
+        snap: &TelemetrySnapshot,
+        unix_timestamp: u64,
+        elapsed_ms: u32,
+    ) -> Option<ShotRecord> {
+        self.now_ms = self
+            .now_ms
+            .saturating_add(elapsed_ms.min(MAX_UPDATE_STEP_MS) as u64);
+        let now = self.now_ms;
+
         // Always push into the pre-shot ring buffer.
-        self.pre_buf[self.pre_buf_pos] = *snap;
+        self.pre_buf[self.pre_buf_pos] = (now, *snap);
         self.pre_buf_pos = (self.pre_buf_pos + 1) % PRE_SHOT_BUFFER_LEN;
         if self.pre_buf_filled < PRE_SHOT_BUFFER_LEN {
             self.pre_buf_filled += 1;
@@ -207,32 +236,12 @@ impl ShotRecorder {
         match current_state {
             RecorderState::Idle => {
                 if above_threshold {
-                    let id = self.next_id;
-                    self.next_id = self.next_id.wrapping_add(1);
-                    let mut points = self.drain_pre_buf();
-                    // Compute the live-point timestamp before pushing so we can
-                    // seed tick_count from it — ensuring subsequent recording
-                    // points continue monotonically after the pre-shot buffer.
-                    let live_t_ms = points
-                        .last()
-                        .map(|p: &ShotPoint| p.time_ms + (RECORD_INTERVAL_TICKS * 50))
-                        .unwrap_or(0);
-                    if points.len() < MAX_SHOT_POINTS {
-                        points.push(snap_to_point(snap, live_t_ms));
-                    }
-                    self.state = RecorderState::Recording {
-                        points,
-                        tick_count: live_t_ms / 50,
-                        record_ticker: 0,
-                        start_unix_ts: unix_timestamp,
-                        shot_id: id,
-                    };
+                    self.start_shot(snap, now, unix_timestamp);
                 } else {
                     self.state = RecorderState::Idle;
                 }
                 None
             }
-
             // Suppress auto-detection until signal drops below threshold.
             RecorderState::Cooldown => {
                 if !above_threshold {
@@ -245,74 +254,39 @@ impl ShotRecorder {
 
             RecorderState::Recording {
                 mut points,
-                tick_count,
-                mut record_ticker,
+                origin_ms,
+                mut last_point_ms,
+                below_since_ms,
                 start_unix_ts,
                 shot_id,
             } => {
-                let new_tick = tick_count + 1;
-                record_ticker += 1;
-
-                if record_ticker >= RECORD_INTERVAL_TICKS {
-                    record_ticker = 0;
-                    if points.len() < MAX_SHOT_POINTS {
-                        let t_ms = new_tick * 50;
-                        points.push(snap_to_point(snap, t_ms));
-                    }
-                }
-
-                if !above_threshold {
-                    self.state = RecorderState::Debouncing {
-                        points,
-                        tick_count: new_tick,
-                        record_ticker,
-                        debounce_ticks: 1,
-                        start_unix_ts,
-                        shot_id,
-                    };
-                } else {
-                    self.state = RecorderState::Recording {
-                        points,
-                        tick_count: new_tick,
-                        record_ticker,
-                        start_unix_ts,
-                        shot_id,
-                    };
-                }
-                None
-            }
-
-            RecorderState::Debouncing {
-                mut points,
-                tick_count,
-                mut record_ticker,
-                debounce_ticks,
-                start_unix_ts,
-                shot_id,
-            } => {
-                let new_tick = tick_count + 1;
-                record_ticker += 1;
-
-                if record_ticker >= RECORD_INTERVAL_TICKS {
-                    record_ticker = 0;
-                    if points.len() < MAX_SHOT_POINTS {
-                        let t_ms = new_tick * 50;
-                        points.push(snap_to_point(snap, t_ms));
-                    }
-                }
-
-                if above_threshold {
-                    // Pressure came back — continue recording.
-                    self.state = RecorderState::Recording {
-                        points,
-                        tick_count: new_tick,
-                        record_ticker,
-                        start_unix_ts,
-                        shot_id,
-                    };
+                let below_since_ms = if above_threshold {
+                    // Pressure came back — reset the debounce window.
                     None
-                } else if debounce_ticks + 1 >= SHOT_END_DEBOUNCE_TICKS {
-                    // Debounce expired — finalise the shot.
+                } else {
+                    Some(below_since_ms.unwrap_or(now))
+                };
+
+                // Record a point whenever the sampling interval has elapsed
+                // (including while below threshold, matching the old
+                // debounce behaviour so the tail of the curve is captured).
+                if points.is_empty() || now - last_point_ms >= RECORD_INTERVAL_MS as u64 {
+                    // `as u32` saturates, so very long stalls can't wrap the timeline.
+                    let t_ms = (now - origin_ms) as u32;
+                    let point = snap_to_point(snap, t_ms);
+                    if points.len() < MAX_SHOT_POINTS {
+                        points.push(point);
+                    } else {
+                        // Buffer full (shot > 50 s): overwrite the tail so
+                        // the recorded duration stays accurate.
+                        *points.last_mut().expect("non-empty") = point;
+                    }
+                    last_point_ms = now;
+                }
+
+                let debounced_out =
+                    below_since_ms.is_some_and(|below| now - below >= SHOT_END_DEBOUNCE_MS as u64);
+                if debounced_out {
                     self.state = RecorderState::Idle;
                     Some(ShotRecord {
                         id: shot_id,
@@ -320,11 +294,11 @@ impl ShotRecorder {
                         points,
                     })
                 } else {
-                    self.state = RecorderState::Debouncing {
+                    self.state = RecorderState::Recording {
                         points,
-                        tick_count: new_tick,
-                        record_ticker,
-                        debounce_ticks: debounce_ticks + 1,
+                        origin_ms,
+                        last_point_ms,
+                        below_since_ms,
                         start_unix_ts,
                         shot_id,
                     };
@@ -345,12 +319,6 @@ impl ShotRecorder {
         let current = std::mem::replace(&mut self.state, RecorderState::Cooldown);
         match current {
             RecorderState::Recording {
-                points,
-                start_unix_ts,
-                shot_id,
-                ..
-            }
-            | RecorderState::Debouncing {
                 points,
                 start_unix_ts,
                 shot_id,
@@ -379,10 +347,7 @@ impl ShotRecorder {
     pub fn is_active(&self) -> bool {
         // Cooldown is intentionally excluded: the shot has been finalised and
         // the UI should show idle even while auto-detection is suppressed.
-        matches!(
-            self.state,
-            RecorderState::Recording { .. } | RecorderState::Debouncing { .. }
-        )
+        matches!(self.state, RecorderState::Recording { .. })
     }
 
     /// Manually starts recording regardless of current pressure.
@@ -395,49 +360,74 @@ impl ShotRecorder {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let points = self.drain_pre_buf();
-        // Seed tick_count from the last pre-shot point so subsequent samples
-        // continue monotonically — same logic as auto-start in the Idle branch.
-        let initial_tick = points.last().map(|p| p.time_ms / 50).unwrap_or(0);
+        self.start_shot_at(self.now_ms, unix_timestamp, id);
+    }
+
+    /// Begins a new shot from the current pre-shot buffer contents. The live
+    /// sample is already in the ring (the caller pushes before transitioning),
+    /// so it is only appended if the decimated pre-shot points don't already
+    /// include it.
+    fn start_shot(&mut self, snap: &TelemetrySnapshot, now: u64, unix_timestamp: u64) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+
+        let (mut points, origin_ms) = self.drain_pre_buf();
+        // `as u32` saturates, so very long stalls can't wrap the timeline.
+        let t_ms = (now - origin_ms) as u32;
+        if points.last().is_none_or(|p| p.time_ms < t_ms) && points.len() < MAX_SHOT_POINTS {
+            points.push(snap_to_point(snap, t_ms));
+        }
+
         self.state = RecorderState::Recording {
             points,
-            tick_count: initial_tick,
-            record_ticker: 0,
+            origin_ms,
+            last_point_ms: now,
+            below_since_ms: None,
             start_unix_ts: unix_timestamp,
             shot_id: id,
         };
     }
 
-    // Drain the pre-shot ring buffer into a Vec of ShotPoints sampled at
-    // RECORD_INTERVAL_TICKS (every 5 × 50ms = 250ms).
-    fn drain_pre_buf(&self) -> Vec<ShotPoint> {
+    /// Shared shot-start implementation for [`force_start`]: seeds the point
+    /// list from the pre-shot ring and enters the `Recording` state. The most
+    /// recent sample is already part of the ring, so no live point is added.
+    fn start_shot_at(&mut self, now: u64, unix_timestamp: u64, id: u32) {
+        let (points, origin_ms) = self.drain_pre_buf();
+        self.state = RecorderState::Recording {
+            points,
+            origin_ms,
+            last_point_ms: now,
+            below_since_ms: None,
+            start_unix_ts: unix_timestamp,
+            shot_id: id,
+        };
+    }
+
+    // Drain the pre-shot ring buffer into a Vec of ShotPoints decimated to
+    // roughly one point per RECORD_INTERVAL_MS (at the intended 50 ms loop
+    // cadence this is every 5th entry). Times are recorder-clock offsets from
+    // the oldest kept entry, so they continue monotonically into the live
+    // portion of the shot regardless of the loop's actual period.
+    fn drain_pre_buf(&self) -> (Vec<ShotPoint>, u64) {
         let filled = self.pre_buf_filled;
         if filled == 0 {
-            return Vec::new();
+            return (Vec::new(), self.now_ms);
         }
 
         // Walk the ring oldest-first.
-        let mut out = Vec::new();
         let start = if filled < PRE_SHOT_BUFFER_LEN {
             0
         } else {
             self.pre_buf_pos // oldest slot
         };
+        let origin_ms = self.pre_buf[start].0;
 
-        for i in 0..filled {
-            // Only keep every RECORD_INTERVAL_TICKS-th entry.
-            if i % RECORD_INTERVAL_TICKS as usize != 0 {
-                continue;
-            }
+        let mut out = Vec::new();
+        for i in (0..filled).step_by(RECORD_DECIMATION) {
             let idx = (start + i) % PRE_SHOT_BUFFER_LEN;
-            let snap = &self.pre_buf[idx];
-            // Time is negative offset from shot start (in ms).
-            // i=0 is the oldest, filled-1 is the newest (= ~0ms before shot).
-            let offset_from_end = filled - 1 - i;
-            let t_ms_neg = offset_from_end as u32 * 50;
-            // We'll correct times to be 0-based after collecting.
+            let (t_abs, snap) = &self.pre_buf[idx];
             out.push(ShotPoint {
-                time_ms: t_ms_neg, // placeholder; will subtract from max below
+                time_ms: (*t_abs - origin_ms) as u32, // saturating cast
                 pressure_bar: snap.pressure_bar,
                 temperature_c: snap.temperature_c,
                 weight_g: snap.weight_g,
@@ -445,14 +435,7 @@ impl ShotRecorder {
             });
         }
 
-        // Convert placeholder times: max value → 0, others are subtracted.
-        if let Some(max_t) = out.iter().map(|p| p.time_ms).max() {
-            for p in &mut out {
-                p.time_ms = max_t - p.time_ms;
-            }
-        }
-
-        out
+        (out, origin_ms)
     }
 }
 
@@ -502,7 +485,7 @@ mod tests {
         let mut rec = ShotRecorder::new();
         // Pressure is above threshold but temperature is below 70 °C.
         for _ in 0..100 {
-            let result = rec.update(&make_snap_at_temp(8.0, 45.0), 0);
+            let result = rec.update(&make_snap_at_temp(8.0, 45.0), 0, 50);
             assert!(result.is_none());
         }
         assert!(!rec.is_active());
@@ -511,9 +494,9 @@ mod tests {
     #[test]
     fn warm_machine_starts_shot() {
         let mut rec = ShotRecorder::new();
-        rec.update(&make_snap_at_temp(8.0, 69.9), 0);
+        rec.update(&make_snap_at_temp(8.0, 69.9), 0, 50);
         assert!(!rec.is_active(), "should not start below 70 °C");
-        rec.update(&make_snap_at_temp(8.0, 70.0), 0);
+        rec.update(&make_snap_at_temp(8.0, 70.0), 0, 50);
         assert!(rec.is_active(), "should start at exactly 70 °C");
     }
 
@@ -521,7 +504,7 @@ mod tests {
     fn idle_below_threshold_stays_idle() {
         let mut rec = ShotRecorder::new();
         for _ in 0..100 {
-            let result = rec.update(&make_snap(0.2), 0);
+            let result = rec.update(&make_snap(0.2), 0, 50);
             assert!(result.is_none());
         }
         assert!(!rec.is_active());
@@ -530,8 +513,8 @@ mod tests {
     #[test]
     fn crossing_threshold_starts_recording() {
         let mut rec = ShotRecorder::new();
-        rec.update(&make_snap(0.2), 0);
-        rec.update(&make_snap(0.6), 0);
+        rec.update(&make_snap(0.2), 0, 50);
+        rec.update(&make_snap(0.6), 0, 50);
         assert!(rec.is_active());
     }
 
@@ -540,15 +523,17 @@ mod tests {
         let mut rec = ShotRecorder::new();
         // Start shot.
         for _ in 0..20 {
-            rec.update(&make_snap(8.0), 1000);
+            rec.update(&make_snap(8.0), 1000, 50);
         }
         // Drop below threshold — shot should not finalise immediately.
-        for i in 0..39 {
-            let result = rec.update(&make_snap(0.1), 1000);
+        // SHOT_END_DEBOUNCE_MS = 2 s = 40 updates at 50 ms, finalising on the
+        // update that completes the 2 s window.
+        for i in 0..40 {
+            let result = rec.update(&make_snap(0.1), 1000, 50);
             assert!(result.is_none(), "premature finalise at debounce tick {i}");
         }
-        // 40th tick below threshold → finalised.
-        let result = rec.update(&make_snap(0.1), 1000);
+        // 41st update below threshold (2 s elapsed) → finalised.
+        let result = rec.update(&make_snap(0.1), 1000, 50);
         assert!(result.is_some());
         let shot = result.unwrap();
         assert!(shot.id > 0);
@@ -560,23 +545,23 @@ mod tests {
     fn debounce_resets_on_pressure_return() {
         let mut rec = ShotRecorder::new();
         for _ in 0..10 {
-            rec.update(&make_snap(8.0), 0);
+            rec.update(&make_snap(8.0), 0, 50);
         }
         // 30 ticks below (not enough to debounce).
         for _ in 0..30 {
-            rec.update(&make_snap(0.0), 0);
+            rec.update(&make_snap(0.0), 0, 50);
         }
         // Pressure comes back.
-        rec.update(&make_snap(7.0), 0);
+        rec.update(&make_snap(7.0), 0, 50);
         assert!(rec.is_active());
         // Now fully debounce.
-        for _ in 0..SHOT_END_DEBOUNCE_TICKS {
-            rec.update(&make_snap(0.0), 0);
+        for _ in 0..(SHOT_END_DEBOUNCE_MS / 50) {
+            rec.update(&make_snap(0.0), 0, 50);
         }
         // Should have finalised now (one extra tick to tip over).
         let mut got_shot = false;
         for _ in 0..5 {
-            if rec.update(&make_snap(0.0), 0).is_some() {
+            if rec.update(&make_snap(0.0), 0, 50).is_some() {
                 got_shot = true;
                 break;
             }
@@ -590,10 +575,10 @@ mod tests {
         let mut rec = ShotRecorder::new();
         // Fill pre-buf with low pressure.
         for _ in 0..PRE_SHOT_BUFFER_LEN {
-            rec.update(&make_snap(0.1), 0);
+            rec.update(&make_snap(0.1), 0, 50);
         }
         // Trigger shot.
-        rec.update(&make_snap(1.0), 1234);
+        rec.update(&make_snap(1.0), 1234, 50);
         assert!(rec.is_active());
         // Finalize immediately.
         let shot = rec.finalize().unwrap();
@@ -608,13 +593,108 @@ mod tests {
     }
 
     #[test]
+    fn recorded_duration_tracks_wall_clock_on_slow_loop() {
+        // Regression test: the hardware main loop historically took ~127 ms
+        // per iteration (75 ms of MAX31865 one-shot sleeps + 50 ms delay +
+        // work) while the recorder credited itself 50 ms per update tick —
+        // a real 30 s shot was recorded as ~15 s. Simulate that slow loop.
+        let mut rec = ShotRecorder::new();
+        let dt_ms: u32 = 127;
+        let mut t_ms = 0u32;
+        // Machine idles below the start threshold.
+        for _ in 0..20 {
+            rec.update(&make_snap(0.1), 0, 50);
+            t_ms += dt_ms;
+        }
+        // A 30 s shot at full pressure.
+        while t_ms < 30_000 {
+            rec.update(&make_snap(9.0), 1000, 127);
+            t_ms += dt_ms;
+        }
+        let shot = rec.finalize().expect("shot should have been recording");
+        let duration_ms = shot.to_summary().duration_ms;
+        // duration_ms includes the pre-shot span (~3 s) by convention, so the
+        // honest ceiling is ~33 s.
+        assert!(
+            (28_000..=34_500).contains(&duration_ms),
+            "30 s shot recorded as {duration_ms} ms — recorder is losing time"
+        );
+    }
+
+    #[test]
     fn finalize_returns_shot_mid_recording() {
         let mut rec = ShotRecorder::new();
         for _ in 0..10 {
-            rec.update(&make_snap(8.0), 999);
+            rec.update(&make_snap(8.0), 999, 50);
         }
         let shot = rec.finalize();
         assert!(shot.is_some());
         assert!(!rec.is_active());
+    }
+
+    #[test]
+    fn point_timestamps_match_wall_clock_with_jitter() {
+        // Loop cadence with realistic jitter around 50 ms; point timestamps
+        // must track the simulated wall clock, not a fixed tick count.
+        let mut rec = ShotRecorder::new();
+        let mut t_ms = 0u32;
+        for _ in 0..20 {
+            rec.update(&make_snap(0.1), 0, 45);
+            t_ms += 45;
+        }
+        rec.update(&make_snap(9.0), 0, 60); // shot starts
+        t_ms += 60;
+        let mut dt = 52u32;
+        while t_ms < 10_000 {
+            if rec.update(&make_snap(9.0), 0, dt).is_some() {
+                panic!("shot finalised early at {t_ms} ms");
+            }
+            t_ms += dt;
+            dt = if dt >= 60 { 44 } else { 60 }; // jitter between 44–60 ms
+        }
+        // Push below threshold and let the debounce finalise the shot.
+        let shot = loop {
+            if let Some(shot) = rec.update(&make_snap(0.1), 0, 50) {
+                break shot;
+            }
+        };
+        let points = &shot.points;
+        // Timestamps strictly increasing.
+        for w in points.windows(2) {
+            assert!(
+                w[0].time_ms < w[1].time_ms,
+                "non-monotonic timestamps: {} then {}",
+                w[0].time_ms,
+                w[1].time_ms
+            );
+        }
+        let duration_ms = shot.to_summary().duration_ms;
+        // 10 s extraction + up to ~2.5 s pre-shot span + 2 s debounce.
+        assert!(
+            (9_500..=15_000).contains(&duration_ms),
+            "13 s of wall clock recorded as {duration_ms} ms"
+        );
+    }
+
+    #[test]
+    fn long_shot_keeps_accurate_duration_after_point_cap() {
+        // A 60 s shot exceeds the 200-point buffer (50 s at 250 ms); the tail
+        // is overwritten so the recorded duration stays wall-clock accurate.
+        let mut rec = ShotRecorder::new();
+        for _ in 0..20 {
+            rec.update(&make_snap(0.1), 0, 50);
+        }
+        let mut t_ms = 0u32;
+        while t_ms < 60_000 {
+            rec.update(&make_snap(9.0), 0, 100);
+            t_ms += 100;
+        }
+        let shot = rec.finalize().expect("shot should be active");
+        assert_eq!(shot.points.len(), MAX_SHOT_POINTS);
+        let duration_ms = shot.to_summary().duration_ms;
+        assert!(
+            (57_000..=63_500).contains(&duration_ms),
+            "60 s shot recorded as {duration_ms} ms"
+        );
     }
 }
