@@ -141,4 +141,27 @@ if [ -f "$BIN" ]; then
   fi
 fi
 
+# 8. Dev build image size fits an OTA slot. The two-OTA table leaves only
+#    1,900,544 B per app slot, and `cargo run` flashes the *dev* profile —
+#    which (debug_assertions + overflow checks) is larger than the release
+#    image that section 7 checks. A dev overflow would only surface at
+#    flash time (espflash image_too_big), so gate it here explicitly.
+stage "dev image size fits OTA slot"
+# Build the dev profile WITH OTA endpoints — the biggest dev image variant;
+# a plain dev build is strictly smaller, so covering this covers all cases.
+CFG_OTA_ENABLED=1 cargo build >/tmp/opencode/ob_dev_ota_build.log 2>&1 \
+  && pass "CFG_OTA_ENABLED=1 dev build OK" \
+  || { tail -30 /tmp/opencode/ob_dev_ota_build.log; fail "OTA dev build"; }
+if espflash save-image --chip esp32 target/xtensa-esp32-espidf/debug/openbarista /tmp/opencode/dev.bin >/dev/null 2>&1; then
+  DEVSIZE=$(stat -c%s /tmp/opencode/dev.bin)
+  SLOT=$((0x1D0000))
+  if [ "$DEVSIZE" -le "$SLOT" ]; then
+    pass "dev image $DEVSIZE bytes fits slot ($SLOT bytes)"
+  else
+    fail "dev image $DEVSIZE bytes exceeds OTA slot $SLOT — cargo run won't flash"
+  fi
+else
+  fail "espflash save-image failed for dev build"
+fi
+
 printf '\n\033[32mAll host verification stages passed — ready for on-device verification.\033[0m\n'

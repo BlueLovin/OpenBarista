@@ -289,9 +289,18 @@ async fn handle_connect(
             .interval(100)
             .window(99);
 
-        info!("pre-connect scan for {}", req.address_text);
+        // 1.5 s, not 3: each scan transiently costs the heap ~10 KB+ (see the
+        // heap probes below) and this baseline is only ~16 KB — a 3 s scan
+        // drove the heap to ~3 KB and OOM-aborted the device. A scale
+        // advertising every 100-500 ms is still found in 1.5 s, and the
+        // auto-reconnect retry loop covers the rest.
+        info!(
+            "pre-connect scan for {} (free heap {}B)",
+            req.address_text,
+            unsafe { esp_idf_svc::sys::esp_get_free_heap_size() }
+        );
         let _ = prescan
-            .start(ble_device, 3000, move |device, _data| {
+            .start(ble_device, 1500, move |device, _data| {
                 let ad = format!("{}", device.addr());
                 if ad.eq_ignore_ascii_case(&prescan_target) {
                     prescan_found2.store(true, Ordering::Release);
@@ -302,6 +311,9 @@ async fn handle_connect(
             .await;
 
         nimble::cancel_all_gap_operations();
+        info!("pre-connect scan done (free heap {}B)", unsafe {
+            esp_idf_svc::sys::esp_get_free_heap_size()
+        });
 
         if !prescan_found.load(Ordering::Acquire) {
             info!(
@@ -316,6 +328,11 @@ async fn handle_connect(
                     display_scale_name(&req.name)
                 );
                 s.active = None;
+                // Count the miss so the reconnect loop backs off instead of
+                // scanning every 15 s indefinitely — each scan cycle leaks a
+                // little NimBLE memory (upstream), and a powered-off scale
+                // used to exhaust the heap within hours.
+                s.prescan_misses = s.prescan_misses.saturating_add(1);
             }
             return;
         }
@@ -323,6 +340,8 @@ async fn handle_connect(
 
         {
             let mut s = lock_or_recover(state);
+            // The scale is back — retry cadence goes back to normal.
+            s.prescan_misses = 0;
             if s.is_active_connection(req.connection_id) {
                 s.message = format!("Connecting to {}...", display_scale_name(&req.name));
             }
@@ -508,6 +527,7 @@ async fn handle_connect(
                 s.state = ScaleConnectionState::Ready;
                 s.message = format!("Connected to {}.", display_scale_name(&req.name));
                 s.battery_percent = None;
+                s.prescan_misses = 0;
             }
             telemetry.update_scale(true, 0.0, 0.0);
 

@@ -47,6 +47,26 @@ use worker::*;
 const SCALE_STARTUP_MESSAGE: &str = "Starting Bluetooth scale transport...";
 const RECONNECT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Backoff ceiling for auto-reconnect when the scale keeps not advertising.
+/// Each pre-connect scan cycle leaks a little NimBLE memory (upstream bug,
+/// ~500 B/cycle observed), so a powered-off scale must not be re-scanned
+/// every 15 s forever — that exhausted the heap within hours and took the
+/// web server down with it. 10 min worst-case wait for a freshly powered-on
+/// scale is the trade; pairing via the settings page bypasses the wait.
+const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Retry delay after `misses` consecutive pre-connect scan misses:
+/// 15 s doubling up to [`RECONNECT_BACKOFF_MAX`].
+fn reconnect_delay(misses: u32) -> Duration {
+    let shift = misses.min(6);
+    Duration::from_secs(
+        RECONNECT_POLL_INTERVAL
+            .as_secs()
+            .saturating_mul(1u64 << shift)
+            .min(RECONNECT_BACKOFF_MAX.as_secs()),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // ScaleRuntime — public entry point
 // ---------------------------------------------------------------------------
@@ -349,10 +369,18 @@ fn reconnect_loop(
     // The Condvar needs a mutex to wait on. We reuse the state mutex so a
     // notify wakes us immediately when conditions change.
     loop {
-        // Sleep until the interval elapses OR someone calls notify_all().
+        // Sleep until the backoff interval elapses OR someone calls
+        // notify_all(). The interval grows with consecutive scan misses so a
+        // powered-off scale doesn't get re-scanned (and NimBLE memory leaked)
+        // every 15 s indefinitely; a manual "Find Scales" or pairing notifies
+        // the condvar and bypasses the wait.
+        let wait = {
+            let s = lock_or_recover(&state);
+            reconnect_delay(s.prescan_misses)
+        };
         {
             let guard = lock_or_recover(&state);
-            let _ = cv.wait_timeout(guard, RECONNECT_POLL_INTERVAL);
+            let _ = cv.wait_timeout(guard, wait);
         }
 
         let request = {

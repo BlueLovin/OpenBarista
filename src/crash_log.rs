@@ -121,7 +121,9 @@ pub fn ram_entries() -> Vec<(u64, String)> {
 /// Loads every persisted entry from NVS (oldest first).
 #[cfg(target_arch = "xtensa")]
 pub fn persisted_entries() -> Vec<(u64, String)> {
-    let mut out = Vec::new();
+    // Pre-sized: growth-reallocs on a full ring transiently need old+new
+    // (~14 KB) on a heap that a BLE scan can squeeze to ~3 KB.
+    let mut out = Vec::with_capacity(RING_SLOTS);
     let Some(nvs) = open_nvs() else {
         return out;
     };
@@ -209,7 +211,7 @@ fn flush_with<G: std::ops::DerefMut<Target = RingState>>(guard_fn: impl FnOnce()
     let Some(nvs) = open_nvs() else { return };
     // Snapshot the pending entries and head under the lock, then release it.
     let (pending, head) = {
-        let mut ring = guard_fn();
+        let ring = guard_fn();
         let pending = unflushed_entries(&ring);
         if pending.is_empty() {
             return;

@@ -36,6 +36,23 @@ static LAST_FEED_SECS: AtomicU32 = AtomicU32::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static CONFIRMED: AtomicBool = AtomicBool::new(false);
 
+/// Free-heap levels for the pressure guard. CALIBRATION: this build's
+/// steady-state free heap is ~16 KB (ESP32 WiFi+BLE coexistence on a 320 KB
+/// part) and HTTP serves fine at that level, so the thresholds must sit well
+/// below it — a floor above steady state reboot-loops the device every boot.
+pub const HEAP_WARN_FREE_BYTES: usize = 12_000;
+/// Restart only below this AND only if it persists (see HEAP_LOW_STREAK).
+/// A reboot reclaims whatever leaked; limping at a few KB means HTTP dies
+/// while the main loop looks alive. High enough that the restart path
+/// (panic print, crash-log NVS write) itself has memory.
+pub const HEAP_REBOOT_FREE_BYTES: usize = 8_000;
+/// Consecutive monitor samples (5 s apart) below the floor before restarting,
+/// so one transient dip during a scan or OTA burst can't kill a healthy boot.
+const HEAP_LOW_STREAK: u32 = 3;
+
+static HEAP_WARNED: AtomicBool = AtomicBool::new(false);
+static HEAP_LOW_STREAK_COUNT: AtomicU32 = AtomicU32::new(0);
+
 /// Records a heartbeat. Call from the main loop.
 pub fn feed() {
     LAST_FEED_SECS.store(uptime_secs(), Ordering::Relaxed);
@@ -77,6 +94,7 @@ pub fn start_monitor() {
             if hang_monitor_paused() {
                 continue;
             }
+            check_heap();
             if stale_for() > HANG_TIMEOUT {
                 // Non-blocking record/flush: if the main loop is stuck while
                 // holding the ring lock, a blocking call would hang this
@@ -93,6 +111,50 @@ pub fn start_monitor() {
             }
         })
         .expect("failed to spawn health monitor thread");
+}
+
+/// Heap-pressure guard. A slow leak anywhere (e.g. the BLE reconnect scan
+/// path) starves LWIP long before anything crashes: HTTP starts serving
+/// empty 200s while the main loop and heartbeat look perfectly alive, so the
+/// hang monitor never fires. WARN once below [`HEAP_WARN_FREE_BYTES`];
+/// restart below [`HEAP_REBOOT_FREE_BYTES`] so the device self-heals.
+fn check_heap() {
+    let free = free_heap_bytes();
+    if free < HEAP_REBOOT_FREE_BYTES {
+        // Persistent-low only: single samples can dip during BLE scans or
+        // flash writes; restarting on those would boot-loop the device.
+        let streak = HEAP_LOW_STREAK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if streak >= HEAP_LOW_STREAK {
+            crate::crash_log::try_record(&format!(
+                "health: free heap {free}B below floor {HEAP_REBOOT_FREE_BYTES}B for {streak} samples, restarting to reclaim leaked memory"
+            ));
+            crate::crash_log::try_flush();
+            println!("[health] free heap {free}B below floor, restarting");
+            restart_device();
+        }
+    } else {
+        HEAP_LOW_STREAK_COUNT.store(0, Ordering::Relaxed);
+    }
+    if free < HEAP_WARN_FREE_BYTES {
+        if !HEAP_WARNED.swap(true, Ordering::Relaxed) {
+            crate::crash_log::record(&format!("health: free heap low: {free}B"));
+            println!("[health] WARNING: free heap low: {free}B");
+        }
+    } else {
+        HEAP_WARNED.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+fn free_heap_bytes() -> usize {
+    // Same counter /api/diagnostics reports, so thresholds line up with what
+    // verify_device.sh asserts.
+    unsafe { esp_idf_svc::sys::esp_get_free_heap_size() as usize }
+}
+
+#[cfg(not(target_arch = "xtensa"))]
+fn free_heap_bytes() -> usize {
+    usize::MAX
 }
 
 /// Marks the running OTA slot as valid once the firmware has proven itself

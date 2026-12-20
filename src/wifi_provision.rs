@@ -1063,16 +1063,36 @@ pub fn start_station_http_server(
 
     // Persistent crash/event log (see crate crash_log).
     server.fn_handler("/api/logs", Method::Get, move |req| {
+        // Stream the JSON entry-by-entry instead of materializing the whole
+        // payload: with a full 64-slot ring the old code built a ~15 KB String
+        // on top of the ~9 KB entry Vec — enough to OOM-abort the device when
+        // a BLE scan has the heap near its floor. Per-entry pieces stay tiny.
         let entries = openbarista::crash_log::all_entries();
-        let payload = crash_logs_json(
-            openbarista::crash_log::boot_count(),
-            openbarista::crash_log::reset_reason_label(),
-            coredump_size(),
-            &entries,
-        );
         let headers = response_headers("application/json; charset=utf-8", "no-store");
-        req.into_response(200, Some("OK"), &headers)?
-            .write_all(payload.as_bytes())?;
+        let mut response = req.into_response(200, Some("OK"), &headers)?;
+        let mut piece = String::with_capacity(160);
+        piece.push_str("{\"boot_count\":");
+        piece.push_str(&openbarista::crash_log::boot_count().to_string());
+        piece.push_str(",\"reset_reason\":\"");
+        piece.push_str(&openbarista::json_escape(
+            openbarista::crash_log::reset_reason_label(),
+        ));
+        piece.push_str("\",\"coredump_bytes\":");
+        piece.push_str(&coredump_size().to_string());
+        piece.push_str(",\"entries\":[");
+        response.write_all(piece.as_bytes())?;
+        for (i, (seq, line)) in entries.iter().enumerate() {
+            let mut piece = String::with_capacity(line.len() + 40);
+            if i > 0 {
+                piece.push(',');
+            }
+            piece.push_str(&format!(
+                "{{\"seq\":{seq},\"line\":\"{}\"}}",
+                openbarista::json_escape(line)
+            ));
+            response.write_all(piece.as_bytes())?;
+        }
+        response.write_all(b"]}")?;
         Ok::<_, anyhow::Error>(())
     })?;
 
@@ -1755,33 +1775,6 @@ fn coredump_size() -> usize {
     } else {
         0
     }
-}
-
-fn crash_logs_json(
-    boot_count: u32,
-    reset_reason: &str,
-    coredump_bytes: usize,
-    entries: &[(u64, String)],
-) -> String {
-    let mut out = String::with_capacity(128 + entries.len() * 96);
-    out.push_str("{\"boot_count\":");
-    out.push_str(&boot_count.to_string());
-    out.push_str(",\"reset_reason\":\"");
-    out.push_str(&openbarista::json_escape(reset_reason));
-    out.push_str("\",\"coredump_bytes\":");
-    out.push_str(&coredump_bytes.to_string());
-    out.push_str(",\"entries\":[");
-    for (i, (seq, line)) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"seq\":{seq},\"line\":\"{}\"}}",
-            openbarista::json_escape(line)
-        ));
-    }
-    out.push_str("]}");
-    out
 }
 
 fn action_result_json(ok: bool, message: &str) -> String {

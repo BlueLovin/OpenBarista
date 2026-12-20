@@ -112,6 +112,11 @@ pub(crate) struct ScaleManagerState {
     pub active: Option<ActiveScaleConnection>,
     pub saved_scale: Option<SavedScale>,
     pub auto_reconnect_suppressed: bool,
+    /// Consecutive auto-reconnect attempts whose pre-connect scan found the
+    /// scale NOT advertising. Drives the reconnect backoff — with the scale
+    /// powered off, retrying every 15 s forever leaks NimBLE memory per scan
+    /// (see reconnect_loop in mod.rs).
+    pub prescan_misses: u32,
     pub weight_g: f32,
     pub flow_gps: f32,
     pub battery_percent: Option<u8>,
@@ -130,6 +135,7 @@ impl ScaleManagerState {
             active: None,
             saved_scale: None,
             auto_reconnect_suppressed: false,
+            prescan_misses: 0,
             weight_g: 0.0,
             flow_gps: 0.0,
             battery_percent: None,

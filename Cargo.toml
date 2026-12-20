@@ -14,6 +14,13 @@ opt-level = "s"
 [profile.dev]
 debug = true
 opt-level = "z"
+# The two-OTA partition table leaves only 1,900,544 B per app slot; the plain
+# dev build overflowed it (espflash image_too_big). Thin LTO + one codegen unit
+# claw back the ~200 KB so `cargo run` can flash. (optimize_for_size is
+# unnecessary: opt-level="z" is already set.)
+lto = "fat"
+codegen-units = 1
+incremental = false
 
 [features]
 default = ["std", "esp-idf-svc/native"]
