@@ -58,13 +58,7 @@ const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// Retry delay after `misses` consecutive pre-connect scan misses:
 /// 15 s doubling up to [`RECONNECT_BACKOFF_MAX`].
 fn reconnect_delay(misses: u32) -> Duration {
-    let shift = misses.min(6);
-    Duration::from_secs(
-        RECONNECT_POLL_INTERVAL
-            .as_secs()
-            .saturating_mul(1u64 << shift)
-            .min(RECONNECT_BACKOFF_MAX.as_secs()),
-    )
+    openbarista::util::backoff_delay(RECONNECT_POLL_INTERVAL, misses, RECONNECT_BACKOFF_MAX)
 }
 
 // ---------------------------------------------------------------------------

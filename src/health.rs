@@ -131,20 +131,16 @@ pub fn start_monitor() {
 /// restart below [`HEAP_REBOOT_FREE_BYTES`] so the device self-heals.
 fn check_heap() {
     let free = free_heap_bytes();
-    if free < HEAP_REBOOT_FREE_BYTES {
-        // Persistent-low only: single samples can dip during BLE scans or
-        // flash writes; restarting on those would boot-loop the device.
-        let streak = HEAP_LOW_STREAK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if streak >= HEAP_LOW_STREAK {
-            crate::crash_log::try_record(&format!(
-                "health: free heap {free}B below floor {HEAP_REBOOT_FREE_BYTES}B for {streak} samples, restarting to reclaim leaked memory"
-            ));
-            crate::crash_log::try_flush();
-            println!("[health] free heap {free}B below floor, restarting");
-            restart_device();
-        }
-    } else {
-        HEAP_LOW_STREAK_COUNT.store(0, Ordering::Relaxed);
+    let (new_streak, restart) =
+        heap_streak_decision(free, HEAP_LOW_STREAK_COUNT.load(Ordering::Relaxed));
+    HEAP_LOW_STREAK_COUNT.store(new_streak, Ordering::Relaxed);
+    if restart {
+        crate::crash_log::try_record(&format!(
+            "health: free heap {free}B below floor {HEAP_REBOOT_FREE_BYTES}B for {HEAP_LOW_STREAK} samples, restarting to reclaim leaked memory"
+        ));
+        crate::crash_log::try_flush();
+        println!("[health] free heap {free}B below floor, restarting");
+        restart_device();
     }
     if free < HEAP_WARN_FREE_BYTES {
         if !HEAP_WARNED.swap(true, Ordering::Relaxed) {
@@ -221,4 +217,76 @@ fn restart_device() -> ! {
 #[cfg(not(target_arch = "xtensa"))]
 fn restart_device() -> ! {
     panic!("health monitor would restart the device now")
+}
+
+/// Pure decision core of [`check_heap`], split out so the persistence and
+/// threshold behavior is unit-testable on the host (the semantics were
+/// boot-looping the device when first deployed — see the calibration note on
+/// the threshold constants).
+///
+/// Returns `(new_streak, restart)`: the streak counts consecutive samples
+/// below [`HEAP_REBOOT_FREE_BYTES`] and resets to 0 above it; a restart is
+/// only requested once the streak reaches [`HEAP_LOW_STREAK`], so a single
+/// transient dip (BLE scan burst, flash-write pressure) can never kill a
+/// healthy boot.
+fn heap_streak_decision(free: usize, streak: u32) -> (u32, bool) {
+    if free < HEAP_REBOOT_FREE_BYTES {
+        let new_streak = streak.saturating_add(1);
+        (new_streak, new_streak >= HEAP_LOW_STREAK)
+    } else {
+        (0, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Steady state on this build is ~14-16 KB free; the floor must sit well
+    // below it (regression guard for the boot-loop incident).
+    #[test]
+    fn floor_is_below_steady_state() {
+        assert!(HEAP_REBOOT_FREE_BYTES < 10_000);
+        assert!(HEAP_WARN_FREE_BYTES < HEAP_REBOOT_FREE_BYTES + 8_000);
+    }
+
+    #[test]
+    fn healthy_heap_never_counts_or_restarts() {
+        for free in [10_000, 14_000, 16_000, 100_000, usize::MAX] {
+            assert_eq!(heap_streak_decision(free, 0), (0, false));
+            assert_eq!(heap_streak_decision(free, 5), (0, false));
+        }
+    }
+
+    #[test]
+    fn single_transient_dip_does_not_restart() {
+        // One sample below the floor: streak counts, no restart yet.
+        assert_eq!(heap_streak_decision(4_000, 0), (1, false));
+        // Recovery resets the streak.
+        assert_eq!(heap_streak_decision(14_000, 2), (0, false));
+    }
+
+    #[test]
+    fn persistent_low_restarts_on_third_sample() {
+        let s0 = heap_streak_decision(4_000, 0);
+        let s1 = heap_streak_decision(4_000, s0.0);
+        let s2 = heap_streak_decision(4_000, s1.0);
+        assert_eq!(s0, (1, false));
+        assert_eq!(s1, (2, false));
+        assert_eq!(s2, (3, true));
+        // Stays tripped if it somehow keeps sampling low.
+        assert_eq!(heap_streak_decision(4_000, s2.0).1, true);
+    }
+
+    #[test]
+    fn streak_saturates_without_overflow() {
+        let (streak, restart) = heap_streak_decision(4_000, u32::MAX);
+        assert_eq!(streak, u32::MAX);
+        assert!(restart);
+    }
+
+    #[test]
+    fn warn_threshold_sits_between_floor_and_steady_state() {
+        assert!(HEAP_WARN_FREE_BYTES < 14_000);
+    }
 }

@@ -494,20 +494,44 @@ where
             board_id(),
         )?;
 
+        // Two-stage retry. Access points rate-limit clients that associate too
+        // frequently — after reboot storms ours answered
+        // "Association refused temporarily, comeback time 292" (~292 s) and
+        // every 3-second retry perpetuated the block, so the device sat in
+        // portal mode "dead" until manual intervention. Cycle 1 catches fast
+        // transients; the 330 s backoff outlives the AP's refusal window;
+        // cycle 2 connects once it clears.
         let mut connected = false;
-        for attempt in 1..=5 {
-            {
-                let mut progress = lock_or_recover(&connect_progress);
-                progress.stage = "connecting".to_owned();
-                progress.attempt = attempt;
-                progress.message = format!("Connecting to '{}' (attempt {attempt}/5)...", ssid);
+        'cycles: for (cycle, backoff) in [(1u8, 0u64), (2, 330)].iter() {
+            for attempt in 1..=5 {
+                {
+                    let mut progress = lock_or_recover(&connect_progress);
+                    progress.stage = "connecting".to_owned();
+                    progress.attempt = (cycle - 1) * 5 + attempt;
+                    progress.message = format!(
+                        "Connecting to '{}' (cycle {cycle}, attempt {attempt}/5)...",
+                        ssid
+                    );
+                }
+                println!("[wifi] Connect attempt {attempt}/5 (cycle {cycle}) to '{ssid}'...");
+                if wifi.connect().is_ok() {
+                    connected = true;
+                    break 'cycles;
+                }
+                thread::sleep(Duration::from_secs(3));
             }
-            println!("[wifi] Connect attempt {attempt}/5 to '{ssid}'...");
-            if wifi.connect().is_ok() {
-                connected = true;
-                break;
+            if *backoff > 0 {
+                println!(
+                    "[wifi] Connect cycle {cycle} failed; backing off {backoff}s before retrying (AP may be rate-limiting associations)..."
+                );
+                {
+                    let mut progress = lock_or_recover(&connect_progress);
+                    progress.message = format!(
+                        "Could not connect; retrying in ~{backoff}s (the network may be temporarily refusing new connections)..."
+                    );
+                }
+                thread::sleep(Duration::from_secs(*backoff));
             }
-            thread::sleep(Duration::from_secs(3));
         }
 
         if connected {
@@ -1078,46 +1102,63 @@ pub fn start_station_http_server(
         // writing, and on a heap squeezed near its floor by a BLE scan that
         // OOM-aborted the device. Per-entry pieces stay tiny.
         //
-        // On a write failure we deliberately return Ok (not Err): the client
-        // is gone; the error path makes esp-idf-svc try to render a 500 over
-        // an already-sent response and leaves the session in a bad state.
-        let headers = response_headers("application/json; charset=utf-8", "no-store");
-        let mut response = req.into_response(200, Some("OK"), &headers)?;
-        let mut piece = String::with_capacity(160);
-        piece.push_str("{\"boot_count\":");
-        piece.push_str(&openbarista::crash_log::boot_count().to_string());
-        piece.push_str(",\"reset_reason\":\"");
-        piece.push_str(&openbarista::json_escape(
+        // Latency: with no Content-Length, esp-idf-svc uses chunked transfer
+        // and httpd_resp_send_chunk issues three sub-sends per chunk (length
+        // line, data, CRLF) — each partial segment stalls ~40 ms behind
+        // Nagle + client delayed-ACK (measured 530 ms with 66 chunks, ~290 ms
+        // even after buffering). So we pre-count the exact payload length in
+        // a cheap no-socket-write pass, declare Content-Length, and stream
+        // raw data — no chunk framing. Peak memory stays ~1 KB.
+        //
+        // The count pass and the stream pass can theoretically disagree if a
+        // crash-log flush lands between them (logs only rotate every 64
+        // events); the sink then stops at the declared length, the client
+        // times out, and the next fetch is correct — dev-only endpoint,
+        // acceptable.
+        let header = openbarista::crash_log::logs_json_header(
+            openbarista::crash_log::boot_count(),
             openbarista::crash_log::reset_reason_label(),
-        ));
-        piece.push_str(",\"coredump_bytes\":");
-        piece.push_str(&coredump_size().to_string());
-        piece.push_str(",\"entries\":[");
-        if response.write_all(piece.as_bytes()).is_err() {
-            return Ok::<_, anyhow::Error>(());
-        }
+            coredump_size(),
+        );
+        let mut total = header.len();
         let mut first = true;
-        let mut failed = false;
         openbarista::crash_log::for_each_entry(|seq, line| {
-            if failed {
-                return;
+            total += openbarista::crash_log::logs_json_entry(seq, line).len();
+            if !first {
+                total += 1; // comma separator
             }
+            first = false;
+        });
+        total += openbarista::crash_log::LOGS_JSON_TRAILER.len();
+
+        let content_length = total.to_string();
+        let base = response_headers("application/json; charset=utf-8", "no-store");
+        let headers = [
+            base[0],
+            base[1],
+            base[2],
+            base[3],
+            base[4],
+            base[5],
+            base[6],
+            ("Content-Length", content_length.as_str()),
+        ];
+        let response = req.into_response(200, Some("OK"), &headers)?;
+        let mut sink = openbarista::util::ChunkWriter::new(response, 4096);
+        sink.write_str(&header);
+        let mut first = true;
+        openbarista::crash_log::for_each_entry(|seq, line| {
             let mut piece = String::with_capacity(line.len() + 40);
             if !first {
                 piece.push(',');
             }
             first = false;
-            piece.push_str(&format!(
-                "{{\"seq\":{seq},\"line\":\"{}\"}}",
-                openbarista::json_escape(line)
-            ));
-            if response.write_all(piece.as_bytes()).is_err() {
-                failed = true;
-            }
+            piece.push_str(&openbarista::crash_log::logs_json_entry(seq, line));
+            sink.write_str(&piece);
         });
-        if !failed {
-            let _ = response.write_all(b"]}");
-        }
+        sink.write_str(openbarista::crash_log::LOGS_JSON_TRAILER);
+        sink.finish();
+        // Deliberately Ok even when the sink failed: see ChunkWriter docs.
         Ok::<_, anyhow::Error>(())
     })?;
 

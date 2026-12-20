@@ -79,6 +79,17 @@ CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2880
 CONFIG_LWIP_TCP_WND_DEFAULT=2880
 
+# --- BLE memory ----------------------------------------------------------------
+# NimBLE's static transport pools default to ~17 KB (MSYS1 24x128, MSYS2
+# 24x320, ACL 24x255) sized for generic BLE applications. This device runs a
+# single low-throughput central link to a scale plus passive scans; halving
+# the pools returns ~10 KB of DRAM to the heap, whose steady-state free space
+# was small enough that a single scan's advertisement-report burst could
+# OOM-abort the device.
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=12
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=10
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=8
+
 # --- FreeRTOS ----------------------------------------------------------------
 # Increase the main task stack to accommodate provisioning + WiFi stack activity.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384

@@ -118,123 +118,56 @@ pub fn ram_entries() -> Vec<(u64, String)> {
     ring().entries.clone()
 }
 
-/// Loads every persisted entry from NVS (oldest first).
-#[cfg(target_arch = "xtensa")]
-pub fn persisted_entries() -> Vec<(u64, String)> {
-    // Pre-sized: growth-reallocs on a full ring transiently need old+new
-    // (~14 KB) on a heap that a BLE scan can squeeze to ~3 KB.
-    let mut out = Vec::with_capacity(RING_SLOTS);
-    let Some(nvs) = open_nvs() else {
-        return out;
-    };
-    for slot in 0..RING_SLOTS {
-        let key = format!("l{slot}");
-        let mut buf = [0u8; MAX_LINE + 8];
-        let Ok(Some(data)) = nvs.get_blob(&key, &mut buf) else {
-            continue;
-        };
-        if data.len() < 8 {
-            continue;
-        }
-        let seq = u64::from_le_bytes(data[..8].try_into().unwrap());
-        let line = String::from_utf8_lossy(&data[8..]).into_owned();
-        out.push((seq, line));
-    }
-    out.sort_by_key(|(seq, _)| *seq);
-    out
-}
-
-/// Merged view of persisted + not-yet-persisted entries (oldest first).
-#[cfg(target_arch = "xtensa")]
-pub fn all_entries() -> Vec<(u64, String)> {
-    let mut merged = persisted_entries();
-    // RAM entries are already-visible iff their seq is above everything
-    // persisted. When nothing is persisted (fresh partition, or the RAM-only
-    // fallback when the crashlog partition is missing), every RAM entry is
-    // new and must be included — otherwise the very first boot record
-    // (seq 0) would be filtered out by the strict `>` below.
-    let persisted_max = merged.last().map(|(seq, _)| *seq);
-    for (seq, line) in ram_entries() {
-        if persisted_max.is_none_or(|max| seq > max) {
-            merged.push((seq, line));
-        }
-    }
-    merged.sort_by_key(|(seq, _)| *seq);
-    merged
-}
-
-/// Streams merged (persisted + unflushed-RAM) entries oldest-first, calling
-/// `emit(seq, line)` per entry WITHOUT materializing the log in memory.
+/// Calls `emit(seq, line)` for every entry, oldest first, WITHOUT
+/// materializing the log in memory (peak cost: one line).
 ///
-/// `all_entries()` peaks at ~10 KB (entry Vec + RAM clone) — enough to
-/// OOM-abort when a BLE scan has the heap near its floor. This walks NVS
-/// slots in seq order (seq map lives on the stack), re-reading each blob
-/// into a single reusable buffer, then appends unflushed RAM entries under
-/// the ring lock. Peak heap cost: O(one line).
-///
-/// Ordering note: every unflushed RAM entry has seq > every persisted seq
-/// (the flush watermark), so persisted-then-RAM is already globally sorted —
-/// no merge buffer needed.
-#[cfg(target_arch = "xtensa")]
+/// Since [`init`] loads the previous boot's persisted entries into the RAM
+/// ring, the ring is the single source of truth and this never touches NVS.
+/// (Measured on-device: re-reading 64 NVS blobs per request cost ~3 ms each
+/// — ~250 ms of pure flash latency on every `/api/logs` fetch.)
 pub fn for_each_entry(mut emit: impl FnMut(u64, &str)) {
-    let Some(nvs) = open_nvs() else {
-        for_each_ram_only(&mut emit);
-        return;
-    };
-
-    // Pass 1: slot -> seq map, on the stack (no heap allocation).
-    let mut order = [(0u64, 0usize); RING_SLOTS];
-    let mut count = 0usize;
-    for slot in 0..RING_SLOTS {
-        // get_blob needs a buffer sized for the whole blob; reuse one.
-        let mut probe = [0u8; MAX_LINE + 8];
-        if let Ok(Some(data)) = nvs.get_blob(&slot_key(slot), &mut probe) {
-            if data.len() >= 8 {
-                order[count] = (u64::from_le_bytes(data[..8].try_into().unwrap()), slot);
-                count += 1;
-            }
-        }
-    }
-    order[..count].sort_by_key(|(seq, _)| *seq);
-
-    // Pass 2: re-read and emit in seq order. A slot whose stored seq no
-    // longer matches was overwritten by a concurrent flush — skip it.
-    let mut buf = [0u8; MAX_LINE + 8];
-    for &(seq, slot) in &order[..count] {
-        if let Ok(Some(data)) = nvs.get_blob(&slot_key(slot), &mut buf) {
-            if data.len() >= 8 && u64::from_le_bytes(data[..8].try_into().unwrap()) == seq {
-                if let Ok(line) = core::str::from_utf8(&data[8..]) {
-                    emit(seq, line);
-                }
-            }
-        }
-    }
-
-    // Unflushed RAM entries, under the lock; emission per entry is a small
-    // socket write (~150 B), acceptable to do while holding the lock.
-    let ring = ring();
-    let persisted_max = count.checked_sub(1).map(|i| order[i].0);
-    for (seq, line) in ring.entries.iter() {
-        if persisted_max.is_none_or(|max| *seq > max) {
-            emit(*seq, line);
-        }
-    }
-}
-
-fn slot_key(slot: usize) -> String {
-    format!("l{slot}")
-}
-
-#[cfg(not(target_arch = "xtensa"))]
-pub fn for_each_entry(mut emit: impl FnMut(u64, &str)) {
-    for_each_ram_only(&mut emit);
-}
-
-fn for_each_ram_only(emit: &mut impl FnMut(u64, &str)) {
     let ring = ring();
     for (seq, line) in ring.entries.iter() {
         emit(*seq, line);
     }
+}
+
+/// Merged view of all entries, oldest first (RAM clone; test/diagnostic
+/// helper — the request path uses [`for_each_entry`]).
+pub fn all_entries() -> Vec<(u64, String)> {
+    ram_entries()
+}
+
+/// How many of the previous boot's persisted entries to reload into the RAM
+/// ring at boot (see the note in [`load_persisted_into_ring`]).
+const KEEP_PERSISTED_ENTRIES: usize = 16;
+
+/// Loads the previous boot's persisted entries into the RAM ring at boot.
+/// Pure so the watermark semantics are host-testable.
+///
+/// `head_seq` is the persisted continuation point (what the next new event
+/// will be numbered). Loaded entries keep their original seqs; the ring cap
+/// evicts the oldest; `flushed_seq` is advanced to the continuation point
+/// because loaded entries are already persisted, and anything new is not.
+fn load_persisted_into_ring(ring: &mut RingState, mut loaded: Vec<(u64, String)>, head_seq: u64) {
+    loaded.sort_by_key(|(seq, _)| *seq);
+    // Keep only the newest entries: the pre-change ring was mostly empty
+    // (explicit events only, ~1 KB) and loading all 64 slots added ~8 KB of
+    // permanent heap — on this build that halved the steady-state free heap
+    // (~14 KB -> ~9 KB) and tripped the heap-pressure guard. Sixteen entries
+    // (~2 KB) preserve the boot-context forensics that matter after a crash.
+    if loaded.len() > KEEP_PERSISTED_ENTRIES {
+        loaded.drain(..loaded.len() - KEEP_PERSISTED_ENTRIES);
+    }
+    for (seq, line) in loaded {
+        if ring.entries.len() == RING_SLOTS {
+            ring.entries.remove(0);
+        }
+        ring.entries.push((seq, line));
+    }
+    let last_loaded = ring.entries.last().map(|(seq, _)| *seq);
+    ring.next_seq = head_seq.max(last_loaded.map_or(0, |seq| seq.saturating_add(1)));
+    ring.flushed_seq = ring.next_seq;
 }
 
 /// Entries not yet persisted to NVS (oldest first).
@@ -456,12 +389,27 @@ pub fn init(nvs_partition: Option<esp_idf_svc::nvs::EspCustomNvsPartition>, buil
                 }
             }),
     );
-    // Continue the sequence where the previous boot left off, *before*
-    // recording this boot's entry.
+    // Load the previous boot's persisted entries into the RAM ring, so
+    // request handlers never touch NVS (re-reading 64 blobs per /api/logs
+    // request measured ~250 ms of flash latency). One-time transient of
+    // roughly one line per slot at boot, when the heap still has headroom.
     {
+        let mut loaded: Vec<(u64, String)> = Vec::with_capacity(RING_SLOTS);
+        if let Some(nvs) = open_nvs() {
+            let mut buf = [0u8; MAX_LINE + 8];
+            for slot in 0..RING_SLOTS {
+                let key = format!("l{slot}");
+                if let Ok(Some(data)) = nvs.get_blob(&key, &mut buf) {
+                    if data.len() >= 8 {
+                        let seq = u64::from_le_bytes(data[..8].try_into().unwrap());
+                        loaded.push((seq, String::from_utf8_lossy(&data[8..]).into_owned()));
+                    }
+                }
+            }
+        }
+        let head = persisted_head_seq();
         let mut ring = ring();
-        ring.next_seq = persisted_head_seq();
-        ring.flushed_seq = ring.next_seq;
+        load_persisted_into_ring(&mut ring, loaded, head);
     }
     let count = boot_count().wrapping_add(1);
     if let Some(nvs) = open_nvs() {
@@ -687,5 +635,196 @@ mod tests {
         // After a successful flush nothing is pending, so a second try_flush
         // still succeeds but is a no-op.
         assert!(try_flush());
+    }
+}
+
+/// JSON header for `GET /api/logs`, up to and including the opening bracket
+/// of `entries`. Split out from the (bin-only) HTTP handler so the exact
+/// bytes are host-testable — a missing `\"` here once produced
+/// `"panic,"coredump_bytes"` and broke the dev panel's JSON.parse.
+pub fn logs_json_header(boot_count: u32, reset_reason: &str, coredump_bytes: usize) -> String {
+    let mut out = String::with_capacity(96);
+    out.push_str("{\"boot_count\":");
+    out.push_str(&boot_count.to_string());
+    out.push_str(",\"reset_reason\":\"");
+    out.push_str(&crate::util::json_escape(reset_reason));
+    out.push_str("\",\"coredump_bytes\":");
+    out.push_str(&coredump_bytes.to_string());
+    out.push_str(",\"entries\":[");
+    out
+}
+
+/// One `entries` element of the `GET /api/logs` JSON (without separator).
+pub fn logs_json_entry(seq: u64, line: &str) -> String {
+    format!(
+        "{{\"seq\":{seq},\"line\":\"{}\"}}",
+        crate::util::json_escape(line)
+    )
+}
+
+/// JSON trailer for `GET /api/logs`.
+pub const LOGS_JSON_TRAILER: &str = "]}";
+
+#[cfg(test)]
+mod logs_json_tests {
+    use super::*;
+
+    #[test]
+    fn logs_json_header_exact_bytes() {
+        assert_eq!(
+            logs_json_header(3, "panic", 0),
+            "{\"boot_count\":3,\"reset_reason\":\"panic\",\"coredump_bytes\":0,\"entries\":["
+        );
+    }
+
+    #[test]
+    fn logs_json_entry_escapes_and_sequences() {
+        assert_eq!(
+            logs_json_entry(7, "ota: validation failed: \"x\"\n"),
+            "{\"seq\":7,\"line\":\"ota: validation failed: \\\"x\\\"\\n\"}"
+        );
+    }
+
+    #[test]
+    fn logs_json_assembles_to_a_single_object() {
+        // Header + entries + trailer must be one valid JSON object; the
+        // comma handling lives between header and first entry, so assert the
+        // full concatenation for the empty and single-entry cases.
+        let empty = format!(
+            "{}{}",
+            logs_json_header(1, "power-on", 0),
+            LOGS_JSON_TRAILER
+        );
+        assert_eq!(
+            empty,
+            "{\"boot_count\":1,\"reset_reason\":\"power-on\",\"coredump_bytes\":0,\"entries\":[]}"
+        );
+        let one = format!(
+            "{}{}{}",
+            logs_json_header(2, "software", 12),
+            logs_json_entry(0, "boot"),
+            LOGS_JSON_TRAILER
+        );
+        assert_eq!(
+            one,
+            "{\"boot_count\":2,\"reset_reason\":\"software\",\"coredump_bytes\":12,\"entries\":[{\"seq\":0,\"line\":\"boot\"}]}"
+        );
+        // Multi-entry: separators between, none trailing.
+        let two = format!(
+            "{}{}{}{}{}",
+            logs_json_header(2, "software", 12),
+            logs_json_entry(0, "a"),
+            ",",
+            logs_json_entry(1, "b"),
+            LOGS_JSON_TRAILER
+        );
+        assert_eq!(
+            two,
+            "{\"boot_count\":2,\"reset_reason\":\"software\",\"coredump_bytes\":12,\"entries\":[{\"seq\":0,\"line\":\"a\"},{\"seq\":1,\"line\":\"b\"}]}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    fn ring_of_n(n: usize) -> RingState {
+        let mut r = RingState::default();
+        for i in 0..n {
+            push_entry(&mut r, &format!("line {i}"));
+        }
+        r
+    }
+
+    #[test]
+    fn loaded_entries_keep_seqs_and_fill_the_ring() {
+        let mut ring = RingState::default();
+        let loaded = vec![(10u64, "a".into()), (11, "b".into()), (12, "c".into())];
+        load_persisted_into_ring(&mut ring, loaded, 13);
+        assert_eq!(
+            ring.entries,
+            vec![(10, "a".into()), (11, "b".into()), (12, "c".into())]
+        );
+        // Continuation point is the persisted head.
+        assert_eq!(ring.next_seq, 13);
+        assert_eq!(ring.flushed_seq, 13);
+        // Loaded entries count as persisted: nothing unflushed yet.
+        assert!(unflushed_entries(&ring).is_empty());
+    }
+
+    #[test]
+    fn unsorted_loaded_entries_are_sorted() {
+        let mut ring = RingState::default();
+        load_persisted_into_ring(&mut ring, vec![(12, "c".into()), (10, "a".into())], 13);
+        assert_eq!(ring.entries[0].0, 10);
+        assert_eq!(ring.entries[1].0, 12);
+    }
+
+    #[test]
+    fn ring_cap_evicts_oldest_loaded() {
+        let mut ring = ring_of_n(RING_SLOTS);
+        let first_seq = ring.entries[0].0;
+        load_persisted_into_ring(&mut ring, vec![(100, "old".into())], 101);
+        assert_eq!(ring.entries.len(), RING_SLOTS);
+        assert_eq!(ring.entries[0].0, first_seq + 1); // oldest evicted
+        assert_eq!(ring.entries.last().unwrap().0, 100);
+    }
+
+    #[test]
+    fn head_beats_loaded_when_head_is_ahead() {
+        // A lost/erased blob set must not drag the continuation point back.
+        let mut ring = RingState::default();
+        load_persisted_into_ring(&mut ring, vec![(5, "x".into())], 60);
+        assert_eq!(ring.next_seq, 60);
+    }
+
+    #[test]
+    fn loaded_last_wins_when_head_is_behind() {
+        // Defends against a stale/missing head key reusing persisted seqs.
+        let mut ring = RingState::default();
+        load_persisted_into_ring(&mut ring, vec![(40, "x".into())], 0);
+        assert_eq!(ring.next_seq, 41);
+    }
+
+    #[test]
+    fn new_events_after_load_are_unflushed_and_continue_seq() {
+        let mut ring = RingState::default();
+        load_persisted_into_ring(&mut ring, vec![(10, "a".into())], 13);
+        push_entry(&mut ring, "fresh");
+        let unflushed = unflushed_entries(&ring);
+        assert_eq!(unflushed, vec![(13, "fresh".into())]);
+        assert_eq!(ring.entries.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_newest_persisted_entries_are_kept() {
+        let mut ring = RingState::default();
+        let loaded: Vec<(u64, String)> = (0..100).map(|i| (i, format!("e{i}"))).collect();
+        load_persisted_into_ring(&mut ring, loaded, 100);
+        // Last KEEP_PERSISTED_ENTRIES survive, in order.
+        assert_eq!(ring.entries.len(), KEEP_PERSISTED_ENTRIES);
+        assert_eq!(ring.entries[0].0, (100 - KEEP_PERSISTED_ENTRIES) as u64);
+        assert_eq!(ring.entries.last().unwrap().0, 99);
+        assert_eq!(ring.next_seq, 100);
+    }
+
+    #[test]
+    fn keeping_less_than_cap_changes_nothing() {
+        let mut ring = RingState::default();
+        load_persisted_into_ring(&mut ring, vec![(1, "a".into()), (2, "b".into())], 3);
+        assert_eq!(ring.entries.len(), 2);
+        assert_eq!(ring.next_seq, 3);
+    }
+
+    #[test]
+    fn keep_bound_is_small_enough_for_the_heap_budget() {
+        // ~110 B per entry; the whole point is to stay ~2 KB, not ~8 KB.
+        assert!(KEEP_PERSISTED_ENTRIES <= 20);
     }
 }

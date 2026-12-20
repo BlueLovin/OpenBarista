@@ -287,7 +287,11 @@ async fn handle_connect(
             .active_scan(false)
             .filter_duplicates(true)
             .interval(100)
-            .window(99);
+            // Half duty cycle: each received advertisement costs host-side
+            // processing memory, and report bursts during dense-RF windows
+            // spiked the heap by ~10 KB in 1.5 s. A 50% duty cycle still
+            // catches a scale advertising every 100-500 ms.
+            .window(50);
 
         // 1.5 s, not 3: each scan transiently costs the heap ~10 KB+ (see the
         // heap probes below) and this baseline is only ~16 KB — a 3 s scan
