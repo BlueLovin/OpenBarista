@@ -146,9 +146,40 @@ ID_A="$(curl -fsS "$BASE/api/settings" | python3 -c "import json,sys; print(json
 
 curl -fsS "$BASE/api/logs" | python3 -c "
 import json, sys
-d = json.load(sys.stdin)
+raw = sys.stdin.buffer.read()
+d = json.loads(raw)
 assert d['entries'] and 'reset' in d['entries'][0]['line'], d
-" && pass "/api/logs valid" || fail "/api/logs"
+assert isinstance(d['boot_count'], int), d
+for e in d['entries']:
+    assert isinstance(e['seq'], int) and isinstance(e['line'], str), e
+# No trailing bytes after the JSON object (a truncated/malformed body would
+# break the dev panel's JSON.parse — regression: the reset_reason value once
+# lost its closing quote).
+assert raw.rstrip().endswith(b']}'), raw[-40:]
+" && pass "/api/logs valid (strict JSON, ${N_ENTRIES:-?} checked via body)" || fail "/api/logs"
+
+# Regression: /api/logs latency. On hardware the per-request NVS re-read
+# version took 290-530 ms; loading persisted entries into the RAM ring at
+# init fixed it (73-97 ms). QEMU's flash is RAM-backed so absolute time is
+# not hardware-comparable — this threshold guards against gross regressions
+# (e.g. accidentally reintroducing per-request blob re-reads at scale).
+# (A Content-Length-not-chunked assertion was tried here and dropped:
+# esp_http_server forces chunked transfer for streamed responses.)
+
+LOGS_AVG="$(python3 - "$BASE" <<'PY'
+import sys, time, urllib.request, statistics
+base = sys.argv[1]
+ts = []
+for _ in range(8):
+    t0 = time.perf_counter()
+    urllib.request.urlopen(base + '/api/logs', timeout=5).read()
+    ts.append((time.perf_counter() - t0) * 1000)
+print(f'{statistics.mean(ts):.1f}')
+PY
+)"
+echo "    GET /api/logs avg=${LOGS_AVG}ms"
+python3 -c "assert float('$LOGS_AVG') < 250, '$LOGS_AVG'" \
+  && pass "/api/logs latency < 250ms" || fail "/api/logs latency ${LOGS_AVG}ms >= 250ms"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/coredump")" = "404" ] \
   && pass "/api/coredump 404 (no dump yet)" || fail "/api/coredump expected 404"
 curl -fsS "$BASE/api/scale" | python3 -c "

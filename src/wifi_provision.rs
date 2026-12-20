@@ -1102,47 +1102,19 @@ pub fn start_station_http_server(
         // writing, and on a heap squeezed near its floor by a BLE scan that
         // OOM-aborted the device. Per-entry pieces stay tiny.
         //
-        // Latency: with no Content-Length, esp-idf-svc uses chunked transfer
-        // and httpd_resp_send_chunk issues three sub-sends per chunk (length
-        // line, data, CRLF) — each partial segment stalls ~40 ms behind
-        // Nagle + client delayed-ACK (measured 530 ms with 66 chunks, ~290 ms
-        // even after buffering). So we pre-count the exact payload length in
-        // a cheap no-socket-write pass, declare Content-Length, and stream
-        // raw data — no chunk framing. Peak memory stays ~1 KB.
-        //
-        // The count pass and the stream pass can theoretically disagree if a
-        // crash-log flush lands between them (logs only rotate every 64
-        // events); the sink then stops at the declared length, the client
-        // times out, and the next fetch is correct — dev-only endpoint,
-        // acceptable.
+        // Latency: the request path is dominated by crash-log NVS access,
+        // which init eliminated by loading persisted entries into the RAM
+        // ring (73-97 ms measured on hardware; 530 ms before). Attempting a
+        // Content-Length + raw stream instead of chunked does NOT work:
+        // esp_http_server forces Transfer-Encoding: chunked once
+        // httpd_resp_send_chunk is used and ignores user-set CL headers
+        // (verified on-device).
         let header = openbarista::crash_log::logs_json_header(
             openbarista::crash_log::boot_count(),
             openbarista::crash_log::reset_reason_label(),
             coredump_size(),
         );
-        let mut total = header.len();
-        let mut first = true;
-        openbarista::crash_log::for_each_entry(|seq, line| {
-            total += openbarista::crash_log::logs_json_entry(seq, line).len();
-            if !first {
-                total += 1; // comma separator
-            }
-            first = false;
-        });
-        total += openbarista::crash_log::LOGS_JSON_TRAILER.len();
-
-        let content_length = total.to_string();
-        let base = response_headers("application/json; charset=utf-8", "no-store");
-        let headers = [
-            base[0],
-            base[1],
-            base[2],
-            base[3],
-            base[4],
-            base[5],
-            base[6],
-            ("Content-Length", content_length.as_str()),
-        ];
+        let headers = response_headers("application/json; charset=utf-8", "no-store");
         let response = req.into_response(200, Some("OK"), &headers)?;
         let mut sink = openbarista::util::ChunkWriter::new(response, 4096);
         sink.write_str(&header);
