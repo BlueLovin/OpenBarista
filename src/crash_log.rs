@@ -155,12 +155,86 @@ pub fn all_entries() -> Vec<(u64, String)> {
     // (seq 0) would be filtered out by the strict `>` below.
     let persisted_max = merged.last().map(|(seq, _)| *seq);
     for (seq, line) in ram_entries() {
-        if persisted_max.map_or(true, |max| seq > max) {
+        if persisted_max.is_none_or(|max| seq > max) {
             merged.push((seq, line));
         }
     }
     merged.sort_by_key(|(seq, _)| *seq);
     merged
+}
+
+/// Streams merged (persisted + unflushed-RAM) entries oldest-first, calling
+/// `emit(seq, line)` per entry WITHOUT materializing the log in memory.
+///
+/// `all_entries()` peaks at ~10 KB (entry Vec + RAM clone) — enough to
+/// OOM-abort when a BLE scan has the heap near its floor. This walks NVS
+/// slots in seq order (seq map lives on the stack), re-reading each blob
+/// into a single reusable buffer, then appends unflushed RAM entries under
+/// the ring lock. Peak heap cost: O(one line).
+///
+/// Ordering note: every unflushed RAM entry has seq > every persisted seq
+/// (the flush watermark), so persisted-then-RAM is already globally sorted —
+/// no merge buffer needed.
+#[cfg(target_arch = "xtensa")]
+pub fn for_each_entry(mut emit: impl FnMut(u64, &str)) {
+    let Some(nvs) = open_nvs() else {
+        for_each_ram_only(&mut emit);
+        return;
+    };
+
+    // Pass 1: slot -> seq map, on the stack (no heap allocation).
+    let mut order = [(0u64, 0usize); RING_SLOTS];
+    let mut count = 0usize;
+    for slot in 0..RING_SLOTS {
+        // get_blob needs a buffer sized for the whole blob; reuse one.
+        let mut probe = [0u8; MAX_LINE + 8];
+        if let Ok(Some(data)) = nvs.get_blob(&slot_key(slot), &mut probe) {
+            if data.len() >= 8 {
+                order[count] = (u64::from_le_bytes(data[..8].try_into().unwrap()), slot);
+                count += 1;
+            }
+        }
+    }
+    order[..count].sort_by_key(|(seq, _)| *seq);
+
+    // Pass 2: re-read and emit in seq order. A slot whose stored seq no
+    // longer matches was overwritten by a concurrent flush — skip it.
+    let mut buf = [0u8; MAX_LINE + 8];
+    for &(seq, slot) in &order[..count] {
+        if let Ok(Some(data)) = nvs.get_blob(&slot_key(slot), &mut buf) {
+            if data.len() >= 8 && u64::from_le_bytes(data[..8].try_into().unwrap()) == seq {
+                if let Ok(line) = core::str::from_utf8(&data[8..]) {
+                    emit(seq, line);
+                }
+            }
+        }
+    }
+
+    // Unflushed RAM entries, under the lock; emission per entry is a small
+    // socket write (~150 B), acceptable to do while holding the lock.
+    let ring = ring();
+    let persisted_max = count.checked_sub(1).map(|i| order[i].0);
+    for (seq, line) in ring.entries.iter() {
+        if persisted_max.is_none_or(|max| *seq > max) {
+            emit(*seq, line);
+        }
+    }
+}
+
+fn slot_key(slot: usize) -> String {
+    format!("l{slot}")
+}
+
+#[cfg(not(target_arch = "xtensa"))]
+pub fn for_each_entry(mut emit: impl FnMut(u64, &str)) {
+    for_each_ram_only(&mut emit);
+}
+
+fn for_each_ram_only(emit: &mut impl FnMut(u64, &str)) {
+    let ring = ring();
+    for (seq, line) in ring.entries.iter() {
+        emit(*seq, line);
+    }
 }
 
 /// Entries not yet persisted to NVS (oldest first).
@@ -184,7 +258,7 @@ fn unflushed_entries(state: &RingState) -> Vec<(u64, String)> {
 /// flash and fragment the partition for no benefit).
 #[cfg(target_arch = "xtensa")]
 pub fn flush() {
-    flush_with(|| ring());
+    flush_with(ring);
 }
 
 /// Non-blocking flush for the panic hook / hang-monitor restart path: if the

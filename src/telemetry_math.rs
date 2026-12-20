@@ -177,7 +177,7 @@ mod tests {
     use super::{
         bar_from_psi, psi_from_voltage, sanitize_signed_weight_g, sanitize_weight_g,
         temperature_c_from_raw, voltage_from_raw, FlowEstimator, FULL_SCALE_PSI,
-        FULL_SCALE_VOLTAGE, PSI_TO_BAR,
+        FULL_SCALE_VOLTAGE,
     };
 
     const REF_RESISTOR: f32 = 430.0;

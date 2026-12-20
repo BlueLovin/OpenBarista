@@ -269,7 +269,7 @@ impl ScaleRuntime {
             self.telemetry.clear_scale();
             // Send while holding the lock so no other thread can sneak in
             // between state update and command dispatch.
-            if let Err(_) = tx.send(WorkerCommand::ConnectTarget(request)) {
+            if tx.send(WorkerCommand::ConnectTarget(request)).is_err() {
                 s.state = ScaleConnectionState::Idle;
                 s.message = "Failed to send connect command.".to_owned();
                 s.active = None;

@@ -52,6 +52,7 @@ const HEAP_LOW_STREAK: u32 = 3;
 
 static HEAP_WARNED: AtomicBool = AtomicBool::new(false);
 static HEAP_LOW_STREAK_COUNT: AtomicU32 = AtomicU32::new(0);
+static SAMPLES: AtomicU32 = AtomicU32::new(0);
 
 /// Records a heartbeat. Call from the main loop.
 pub fn feed() {
@@ -95,6 +96,16 @@ pub fn start_monitor() {
                 continue;
             }
             check_heap();
+            // Serial heap heartbeat: lets us watch memory trends during load
+            // tests without adding HTTP traffic (which is itself suspect).
+            SAMPLES.fetch_add(1, Ordering::Relaxed);
+            if SAMPLES.load(Ordering::Relaxed).is_multiple_of(6) {
+                println!(
+                    "[health] heap: free={}B min={}B",
+                    free_heap_bytes(),
+                    min_free_heap_bytes()
+                );
+            }
             if stale_for() > HANG_TIMEOUT {
                 // Non-blocking record/flush: if the main loop is stuck while
                 // holding the ring lock, a blocking call would hang this
@@ -150,6 +161,16 @@ fn free_heap_bytes() -> usize {
     // Same counter /api/diagnostics reports, so thresholds line up with what
     // verify_device.sh asserts.
     unsafe { esp_idf_svc::sys::esp_get_free_heap_size() as usize }
+}
+
+#[cfg(target_arch = "xtensa")]
+fn min_free_heap_bytes() -> usize {
+    unsafe { esp_idf_svc::sys::esp_get_minimum_free_heap_size() as usize }
+}
+
+#[cfg(not(target_arch = "xtensa"))]
+fn min_free_heap_bytes() -> usize {
+    usize::MAX
 }
 
 #[cfg(not(target_arch = "xtensa"))]

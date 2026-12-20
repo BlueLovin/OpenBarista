@@ -69,6 +69,16 @@ CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
 CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
 CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
 
+# --- LWIP TCP buffers ---------------------------------------------------------
+# ESP-IDF defaults give every TCP connection a 5,744 B send buffer + 5,744 B
+# receive window (~11.5 KB per connection, up to ~46 KB with max_open_sockets
+# = 4) — on a heap whose steady-state free is only ~16 KB this compounded
+# with BLE scan transients into OOM aborts. This device serves 6 KB pages and
+# 1 Hz JSON; 2,880 B windows (2×MSS, the IDF minimum) are plenty. OTA upload
+# throughput is unaffected on a LAN (QEMU verify asserts it).
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2880
+CONFIG_LWIP_TCP_WND_DEFAULT=2880
+
 # --- FreeRTOS ----------------------------------------------------------------
 # Increase the main task stack to accommodate provisioning + WiFi stack activity.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384

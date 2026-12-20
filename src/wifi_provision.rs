@@ -595,6 +595,11 @@ fn start_connecting_status_portal(
     let progress_for_status = progress.clone();
     let server_config = HttpConfig {
         stack_size: 10240,
+        // Recycle idle/half-closed sessions quickly. The 20-minute default
+        // kept every closed-by-client connection's socket buffers allocated
+        // for up to 20 min (~1.3 KB each), which on a ~16 KB heap baseline
+        // compounded with BLE scan transients into OOM aborts.
+        session_timeout: Duration::from_secs(15),
         ..Default::default()
     };
     let mut server = EspHttpServer::new(&server_config)?;
@@ -810,6 +815,11 @@ fn run_captive_portal(
 
     let server_config = HttpConfig {
         stack_size: 10240,
+        // Recycle idle/half-closed sessions quickly. The 20-minute default
+        // kept every closed-by-client connection's socket buffers allocated
+        // for up to 20 min (~1.3 KB each), which on a ~16 KB heap baseline
+        // compounded with BLE scan transients into OOM aborts.
+        session_timeout: Duration::from_secs(15),
         ..Default::default()
     };
     let mut server = EspHttpServer::new(&server_config)?;
@@ -1063,11 +1073,14 @@ pub fn start_station_http_server(
 
     // Persistent crash/event log (see crate crash_log).
     server.fn_handler("/api/logs", Method::Get, move |req| {
-        // Stream the JSON entry-by-entry instead of materializing the whole
-        // payload: with a full 64-slot ring the old code built a ~15 KB String
-        // on top of the ~9 KB entry Vec — enough to OOM-abort the device when
-        // a BLE scan has the heap near its floor. Per-entry pieces stay tiny.
-        let entries = openbarista::crash_log::all_entries();
+        // Stream via crash_log::for_each_entry — the previous version
+        // materialized the entry list (~10 KB Vec + RAM clone) before
+        // writing, and on a heap squeezed near its floor by a BLE scan that
+        // OOM-aborted the device. Per-entry pieces stay tiny.
+        //
+        // On a write failure we deliberately return Ok (not Err): the client
+        // is gone; the error path makes esp-idf-svc try to render a 500 over
+        // an already-sent response and leaves the session in a bad state.
         let headers = response_headers("application/json; charset=utf-8", "no-store");
         let mut response = req.into_response(200, Some("OK"), &headers)?;
         let mut piece = String::with_capacity(160);
@@ -1077,22 +1090,34 @@ pub fn start_station_http_server(
         piece.push_str(&openbarista::json_escape(
             openbarista::crash_log::reset_reason_label(),
         ));
-        piece.push_str("\",\"coredump_bytes\":");
+        piece.push_str(",\"coredump_bytes\":");
         piece.push_str(&coredump_size().to_string());
         piece.push_str(",\"entries\":[");
-        response.write_all(piece.as_bytes())?;
-        for (i, (seq, line)) in entries.iter().enumerate() {
+        if response.write_all(piece.as_bytes()).is_err() {
+            return Ok::<_, anyhow::Error>(());
+        }
+        let mut first = true;
+        let mut failed = false;
+        openbarista::crash_log::for_each_entry(|seq, line| {
+            if failed {
+                return;
+            }
             let mut piece = String::with_capacity(line.len() + 40);
-            if i > 0 {
+            if !first {
                 piece.push(',');
             }
+            first = false;
             piece.push_str(&format!(
                 "{{\"seq\":{seq},\"line\":\"{}\"}}",
                 openbarista::json_escape(line)
             ));
-            response.write_all(piece.as_bytes())?;
+            if response.write_all(piece.as_bytes()).is_err() {
+                failed = true;
+            }
+        });
+        if !failed {
+            let _ = response.write_all(b"]}");
         }
-        response.write_all(b"]}")?;
         Ok::<_, anyhow::Error>(())
     })?;
 
