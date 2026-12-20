@@ -293,11 +293,11 @@ async fn handle_connect(
             // catches a scale advertising every 100-500 ms.
             .window(50);
 
-        // 1.5 s, not 3: each scan transiently costs the heap ~10 KB+ (see the
-        // heap probes below) and this baseline is only ~16 KB — a 3 s scan
-        // drove the heap to ~3 KB and OOM-aborted the device. A scale
-        // advertising every 100-500 ms is still found in 1.5 s, and the
-        // auto-reconnect retry loop covers the rest.
+        // 1.5 s, not 3: each scan transiently costs heap headroom (see the
+        // free-heap probes around it) and the pre-scan baseline used to be
+        // tight enough that a 3 s scan drove it to ~3 KB and OOM-aborted the
+        // device. A scale advertising every 100-500 ms is still found in
+        // 1.5 s, and the auto-reconnect retry loop covers the rest.
         info!(
             "pre-connect scan for {} (free heap {}B)",
             req.address_text,
