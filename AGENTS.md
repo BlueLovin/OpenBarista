@@ -2,7 +2,9 @@
 
 ## Commands
 - Build: `cargo build` (default target: `xtensa-esp32-espidf`)
-- Flash+monitor: `cargo run` (runner: `espflash flash --monitor --partition-table partitions_two_ota.csv --erase-parts otadata`)
+- Flash+monitor: `CFG_OTA_ENABLED=1 cargo run` (runner: `scripts/flash.sh` refuses non-OTA development images, then calls espflash with the two-slot table)
+- Wireless dev upload: `bash scripts/upload.sh <device-host>` (always builds with OTA enabled and QEMU disabled)
+- Browser-upload image: `bash scripts/upload.sh --build-only firmware.bin`
 - Source env before Cargo: `source .esp/export-esp.sh` (needed for LLVM/libclang; rerun `bash scripts/bootstrap.sh` if missing)
 - Host lib tests: `cargo test --lib --target $(rustc -vV | awk '/host:/ {print $2}')`
 - Headless UI (no hardware): `python3 scripts/headless_ui.py --port 4173`
@@ -32,7 +34,7 @@
 
 Steps: `espflash save-image` the new build, make sure the currently flashed firmware was built with `CFG_OTA_ENABLED=1`, then visit http://device-ip/upload. Flash erase takes ~30–60 s — don't power off mid-flash.
 
-NOTE: switching to the two-OTA partition table requires **one** final USB flash (`cargo run`); you cannot OTA from an old single-app build.
+NOTE: switching to the two-OTA partition table requires **one** final USB flash (`CFG_OTA_ENABLED=1 cargo run`); you cannot OTA from an old single-app build.
 
 ## Crash Logging & Health
 - Panic messages, boot count and reset reasons persist to a dedicated `crashlog` NVS partition (`src/crash_log.rs`, separate from the default NVS so log rewrites can't exhaust credentials/shots storage); panic register/task dumps persist to the `coredump` partition (ELF).
@@ -43,9 +45,11 @@ NOTE: switching to the two-OTA partition table requires **one** final USB flash 
 ## QEMU (e2e + performance, no hardware)
 - The real firmware runs in the Espressif QEMU fork: `CFG_QEMU=1` swaps Wi-Fi/BLE/sensors for emulated Ethernet (openeth), a disabled BLE runtime and a synthetic sensor profile — the entire HTTP + OTA + crash-log stack is exercised.
 - `bash scripts/qemu.sh build <flash.bin> [app.bin]` builds a bootable 4 MB flash image (unicore: the emulator's dual-core model is imperfect); `bash scripts/qemu.sh run <flash.bin> [port]` boots it (port forwards to device :80; needs libslirp).
-- `bash scripts/verify_qemu.sh` (~3–5 min): boots the image and runs endpoint e2e, telemetry-liveness, HTTP latency / telemetry-rate / heap-floor / OTA-upload-throughput performance thresholds, an OTA round trip and a panic round trip. QEMU is unreliable around OTA/panic *reboots* (upstream emulator issue) — those phases retry and degrade to a WARN unless `QEMU_OTA_STRICT=1` / `QEMU_PANIC_STRICT=1`. Hardware remains authoritative for OTA (see below).
+- `bash scripts/verify_qemu.sh` (~3–5 min): boots the image and runs endpoint e2e, telemetry-liveness, HTTP latency / telemetry-rate / heap-floor / OTA-upload-throughput performance thresholds, an OTA round trip, a panic round trip, and saved-shot navigation with no scale at 16 KB free heap. QEMU is unreliable around OTA/panic *reboots* (upstream emulator issue) — those phases retry and degrade to a WARN unless `QEMU_OTA_STRICT=1` / `QEMU_PANIC_STRICT=1`. Hardware remains authoritative for OTA (see below).
 - QEMU crash-log note: the QEMU build runs the crash log RAM-only (flash writes right after a large OTA write wedge the emulated flash controller); `verify_device.sh` still asserts true NVS persistence on hardware.
 - Tearing down QEMU mid-flash-write corrupts the flash file's NVS state — always boot from a fresh copy (the scripts do).
+
+- Saved-shot regression alone: `QEMU_TEST_FREE_HEAP=16384 bash scripts/qemu.sh build /tmp/shot-flash.bin /tmp/shot-app.bin && python3 scripts/verify_shot_history.py --flash /tmp/shot-flash.bin`. Hardware (read-only): `python3 scripts/verify_shot_history.py --base-url http://<device-ip>`. See `docs/shot-history-regression.md` for red/green evidence. The heap limiter is QEMU-only; never deploy a QEMU image to hardware.
 
 ## Verification (merge gate)
 - **Host gate (no hardware, run before every merge):** `bash scripts/verify.sh` — rustfmt, clippy, host unit tests, partition-table consistency (offsets/overlap/slot size vs `FIRMWARE_MAX`), required sdkconfig flags, xtensa build, `CFG_OTA_ENABLED=1` release build, and OTA image size vs slot (saves `/tmp/opencode/firmware.bin`).

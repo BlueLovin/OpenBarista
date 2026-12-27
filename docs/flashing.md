@@ -17,10 +17,10 @@ Once your [toolchain is set up]({{ site.baseurl }}/setup/):
 ```sh
 cd OpenBarista
 source .esp/export-esp.sh
-cargo run
+CFG_OTA_ENABLED=1 cargo run
 ```
 
-That's it. `cargo run` compiles the firmware, flashes it to the connected ESP32, and opens the serial monitor.
+This compiles the firmware, flashes it to the connected ESP32, and opens the serial monitor. The local runner refuses builds without OTA enabled so a test flash cannot accidentally remove wireless update access. OTA is unauthenticated: use it only for development on a trusted network; ordinary builds still default to OTA disabled.
 
 ---
 
@@ -45,10 +45,11 @@ First build takes a while (~5–15 min) as it compiles ESP-IDF and all dependenc
 Connect your ESP32 via USB, then:
 
 ```sh
-cargo run
+CFG_OTA_ENABLED=1 cargo run
 ```
 
-Under the hood this runs `espflash flash --monitor` (configured in `.cargo/config.toml`).
+Under the hood `scripts/flash.sh` checks that OTA is present, then runs
+`espflash flash --monitor` (configured in `.cargo/config.toml`).
 
 If you want to flash without monitoring:
 
@@ -78,8 +79,8 @@ You should see output like:
 For a smaller, faster binary:
 
 ```sh
-cargo build --release
-cargo run --release
+CFG_OTA_ENABLED=1 cargo build --release
+CFG_OTA_ENABLED=1 cargo run --release
 ```
 
 ---
@@ -104,7 +105,7 @@ The two-slot partition table must be flashed once over USB (it can't be
 installed over the air from the old single-app layout):
 
 ```sh
-cargo run   # flashes bootloader + new partition table + app
+CFG_OTA_ENABLED=1 cargo run   # flashes bootloader + new partition table + app
 ```
 
 The app you flash now must be built with `CFG_OTA_ENABLED=1` for the upload
@@ -117,12 +118,18 @@ CFG_OTA_ENABLED=1 cargo run
 ### Pushing a new firmware
 
 ```sh
-# 1. Build the image
-CFG_OTA_ENABLED=1 cargo build --release
-espflash save-image --chip esp32 target/xtensa-esp32-espidf/release/openbarista firmware.bin
+# Build and upload over the network. Always retains OTA for the next update.
+bash scripts/upload.sh openbarista.local
 
-# 2. Upload it: open http://<device-ip>/upload and pick firmware.bin
+# Or build an image to select at http://<device-ip>/upload:
+bash scripts/upload.sh --build-only firmware.bin
 ```
+
+The helper forces `CFG_OTA_ENABLED=1 CFG_QEMU=0`, checks the built ELF contains
+the OTA route and that the image fits its slot, and never accepts an arbitrary
+prebuilt image. A conflicting shell environment cannot silently disable OTA.
+For deliberate non-OTA production flashing, bypass the local runner with an
+explicit `espflash` command.
 
 The flash erase takes 30–60 seconds — leave the machine powered on. The device
 reboots automatically when done.

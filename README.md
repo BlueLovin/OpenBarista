@@ -160,7 +160,7 @@ Target and runner are configured in `.cargo/config.toml`:
 
 - Target: `xtensa-esp32-espidf`
 - Linker: `ldproxy`
-- Runner: `espflash flash --monitor`
+- Runner: `bash scripts/flash.sh` (guards OTA retention, then `espflash flash --monitor`)
 
 Toolchain channel is pinned in `rust-toolchain.toml`:
 
@@ -270,10 +270,23 @@ After environment setup, use normal Cargo flow:
 
 ```sh
 cargo build
-cargo run
+CFG_OTA_ENABLED=1 cargo run
 ```
 
-Because the runner is configured, `cargo run` flashes and opens monitor output.
+The local USB runner refuses images without OTA so a development flash cannot
+accidentally remove wireless updates. Production builds still default to OTA
+disabled; use an explicit `espflash` command when that is intentional.
+
+For subsequent wireless test uploads (always rebuilds with OTA enabled and QEMU
+disabled, even if your shell has conflicting flags):
+
+```sh
+bash scripts/upload.sh openbarista.local
+# Or produce an OTA-enabled image for the browser upload page:
+bash scripts/upload.sh --build-only firmware.bin
+```
+
+**Development/trusted networks only:** OTA endpoints are unauthenticated.
 
 If you need explicit env export in your shell session:
 

@@ -74,13 +74,17 @@ credentials survive because NVS keeps its old offset.
 ### Pushing a new firmware
 
 ```sh
-# 1. Build the image (a release build fits comfortably in the 1.9 MB slot)
-CFG_OTA_ENABLED=1 cargo build --release
-espflash save-image --chip esp32 \
-  target/xtensa-esp32-espidf/release/openbarista firmware.bin
+# Build and upload, always retaining OTA for future wireless updates:
+bash scripts/upload.sh openbarista.local
 
-# 2. Open http://<device-ip>/upload and select firmware.bin
+# Or build an image, then select it at http://<device-ip>/upload:
+bash scripts/upload.sh --build-only firmware.bin
 ```
+
+The local upload helper forces `CFG_OTA_ENABLED=1 CFG_QEMU=0` and validates the
+built ELF has the upload route. The USB Cargo runner also refuses non-OTA
+images. Production builds remain OTA-disabled by default; deliberately flashing
+one requires an explicit `espflash` invocation rather than the dev runner.
 
 Notes:
 
