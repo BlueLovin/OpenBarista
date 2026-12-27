@@ -4,11 +4,23 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      # Keep bindgen on the known-good LLVM 20 shipped with this Rust release.
+      # Unpinned espup installs now select LLVM 22, producing opaque SPI/RMT
+      # bindings that esp-idf-hal 0.46 cannot compile against.
+      ESP_RUST_TOOLCHAIN_VERSION: "1.93.0.0"
+      ESP_IDF_ESPUP_CLANG_SYMLINK: err
 
     steps:
       - name: Checkout repository
@@ -27,12 +39,6 @@ jobs:
       - name: Install stable Rust (bootstrap toolchain)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo registry and build outputs
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-
       - name: Install Espressif Rust toolchain and flash tools
         shell: bash
         run: |
@@ -41,18 +47,29 @@ jobs:
           cargo +stable install espup --locked
           espup install \
             --name esp \
+            --toolchain-version "${ESP_RUST_TOOLCHAIN_VERSION}" \
             --targets esp32 \
             --std \
             --export-file "${GITHUB_WORKSPACE}/.esp/export-esp.sh"
           source "${GITHUB_WORKSPACE}/.esp/export-esp.sh"
-          cargo install --locked ldproxy espflash cargo-espflash
+          cargo +stable install --locked ldproxy espflash cargo-espflash
+          rustc +esp -vV
+          printf 'LIBCLANG_PATH=%s\n' "${LIBCLANG_PATH}"
+
+      # rust-cache inspects the active compiler, so esp must exist first.
+      - name: Cache Cargo registry and build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: esp-${{ env.ESP_RUST_TOOLCHAIN_VERSION }}
+          workspaces: |
+            . -> target
 
       - name: Build release firmware
         shell: bash
         run: |
           set -euo pipefail
           source "${GITHUB_WORKSPACE}/.esp/export-esp.sh"
-          cargo build --release --target xtensa-esp32-espidf
+          cargo build --locked --release --target xtensa-esp32-espidf
 
       - name: Collect flash-ready artifact
         shell: bash
