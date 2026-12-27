@@ -70,7 +70,22 @@ compare the streamed bytes to serde's original serialization (empty/single/
 120/200 points, with/without scale, nonfinite temperature) and check bounded
 chunks and client-disconnect handling.
 
-## Run it
+## Re-run the red test on main
+
+Use a separate worktree so the fix stays untouched. Apply only the QEMU heap
+reservation, not the streaming implementation; run the current test against
+the resulting main image. This is expected to exit nonzero with an allocation
+abort:
+
+```sh
+source .esp/export-esp.sh
+git worktree add --detach /tmp/openbarista-shot-main eaec1b2
+git diff eaec1b2 ca530f2 -- src/main.rs | git -C /tmp/openbarista-shot-main apply
+(cd /tmp/openbarista-shot-main && QEMU_TEST_FREE_HEAP=16384 bash scripts/qemu.sh build /tmp/shot-main.bin /tmp/shot-main-app.bin)
+python3 scripts/verify_shot_history.py --flash /tmp/shot-main.bin
+```
+
+## Run the green test
 
 ```sh
 source .esp/export-esp.sh
@@ -98,3 +113,38 @@ bash scripts/upload.sh openbarista.local
 
 This always builds with OTA enabled and emulator mode disabled. OTA is
 unauthenticated and intended only for development on trusted networks.
+
+## Real-device verification
+
+The source fix (`4784a64`, including the local-upload safeguards) was uploaded
+over the network and tested on the original device, with its saved scale still
+disconnected:
+
+- All 10 existing shot summaries survived byte-for-byte, including after two
+  OTA updates and the intentional panic tests. Temperature calibration was
+  preserved.
+- 30 saved-shot loads passed on `4784a64-dev`, and another 30 passed on the final
+  `4784a64-3` image. Boot count stayed unchanged during each regression run;
+  telemetry and uptime advanced.
+- Headless Chromium navigated from the actual history list to shots 362, 355
+  and 353, rendered charts and metrics, and started replay without JavaScript
+  errors. Requests used compact headers to stay below the existing ESP-IDF
+  header-size limit; responses came directly from the device, not mocks.
+- `bash scripts/verify_device.sh <device-ip> --ota --panic` passed: persisted
+  panic message, panic reset reason, boot count 209 → 210 → 211, new build ID,
+  OTA slot confirmation, and live telemetry on the new firmware.
+- `/upload` still returns HTTP 200 on the final image. The initial upload helper
+  was deliberately invoked with `CFG_OTA_ENABLED=0 CFG_QEMU=1` in its parent
+  environment; its forced flags correctly produced OTA-enabled hardware
+  firmware, and the second wireless update verified continued OTA access.
+- `scripts/verify.sh` passed (85 Rust tests, 4 upload-safety tests, format,
+  clippy, target builds and image sizes). `scripts/verify_qemu.sh` passed,
+  including the low-memory regression. Its existing OTA/panic reboot phases
+  emitted emulator-flakiness warnings; the hardware round trips passed.
+
+The first general hardware-gate run on a warm device tripped its **existing**
+20 KB free-heap floor (~18 KB was available), before reaching the OTA/panic
+phases. The full gate passed from a fresh boot (21,804 bytes at its heap check).
+No threshold was lowered or test skipped. Warm no-scale hardware can operate
+below that generic floor, which is why the regression explicitly exercises
+complete shot responses at 16 KB instead of relying on the general heap check.
