@@ -59,6 +59,33 @@ pub struct ShotRecord {
 }
 
 impl ShotRecord {
+    /// Stream the detail response without a whole-shot JSON allocation.
+    /// A 200-point response exceeds the free heap on Wi-Fi/BLE hardware;
+    /// serializing one point at a time keeps the temporary allocation small.
+    /// Transport failures are recorded by the sink, not returned as a second
+    /// HTTP response (see ChunkWriter).
+    pub fn write_json<W: crate::util::ByteWrite>(
+        &self,
+        sink: &mut crate::util::ChunkWriter<W>,
+    ) -> serde_json::Result<()> {
+        sink.write_str(&format!(
+            "{{\"id\":{},\"unix_timestamp\":{},\"points\":[",
+            self.id, self.unix_timestamp
+        ));
+        for (i, point) in self.points.iter().enumerate() {
+            if sink.failed() {
+                return Ok(());
+            }
+            if i > 0 {
+                sink.write_str(",");
+            }
+            sink.write_str(&serde_json::to_string(point)?);
+        }
+        sink.write_str("]}");
+        sink.finish();
+        Ok(())
+    }
+
     pub fn to_summary(&self) -> ShotSummary {
         let duration_ms = self.points.last().map(|p| p.time_ms).unwrap_or(0);
 
@@ -478,6 +505,69 @@ mod tests {
             flow_gps: 0.0,
             recording_active: false,
         }
+    }
+
+    #[test]
+    fn streamed_shot_json_matches_serde_with_bounded_chunks() {
+        struct BoundedSink(Vec<u8>);
+        impl crate::util::ByteWrite for BoundedSink {
+            fn write_all_bytes(&mut self, bytes: &[u8]) -> bool {
+                assert!(bytes.len() <= 1024, "whole-shot JSON must not be buffered");
+                self.0.extend_from_slice(bytes);
+                true
+            }
+        }
+        for count in [0, 1, 120, MAX_SHOT_POINTS] {
+            for has_scale in [false, true] {
+                let shot = ShotRecord {
+                    id: u32::MAX,
+                    unix_timestamp: u64::MAX,
+                    points: (0..count)
+                        .map(|i| ShotPoint {
+                            time_ms: i as u32 * 250,
+                            pressure_bar: 9.0,
+                            temperature_c: if i == 0 { f32::NAN } else { 93.1 },
+                            weight_g: if has_scale { i as f32 * 0.5 } else { 0.0 },
+                            flow_gps: if has_scale { 1.2 } else { 0.0 },
+                        })
+                        .collect(),
+                };
+                let mut sink = crate::util::ChunkWriter::new(BoundedSink(Vec::new()), 1024);
+                shot.write_json(&mut sink).unwrap();
+                let output = sink.into_inner().0;
+                let _: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(output, serde_json::to_vec(&shot).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_shot_json_stops_after_client_disconnect() {
+        struct Disconnected(usize);
+        impl crate::util::ByteWrite for Disconnected {
+            fn write_all_bytes(&mut self, _: &[u8]) -> bool {
+                self.0 += 1;
+                false
+            }
+        }
+        let shot = ShotRecord {
+            id: 1,
+            unix_timestamp: 0,
+            points: vec![
+                ShotPoint {
+                    time_ms: 0,
+                    pressure_bar: 9.0,
+                    temperature_c: 93.0,
+                    weight_g: 0.0,
+                    flow_gps: 0.0,
+                };
+                MAX_SHOT_POINTS
+            ],
+        };
+        let mut sink = crate::util::ChunkWriter::new(Disconnected(0), 1024);
+        shot.write_json(&mut sink).unwrap();
+        assert!(sink.failed());
+        assert_eq!(sink.into_inner().0, 1);
     }
 
     #[test]

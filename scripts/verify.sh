@@ -37,6 +37,9 @@ cargo test --lib --target "$HOST_TARGET" >/tmp/opencode/ob_test.log 2>&1 \
   && pass "$(grep -h 'test result' /tmp/opencode/ob_test.log | tail -1)" \
   || { tail -30 /tmp/opencode/ob_test.log; fail "unit tests"; }
 
+stage "local upload safety tests"
+python3 scripts/test_dev_upload.py && pass "local uploads retain OTA" || fail "local upload safety"
+
 # 4. Partition table sanity: offsets, overlap, 4 MB bound, slot size match
 stage "partition table"
 python3 - <<'EOF'

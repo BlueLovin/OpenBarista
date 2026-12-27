@@ -142,6 +142,23 @@ fn run_qemu(
     openbarista::crash_log::record("qemu: online via openeth");
     openbarista::crash_log::flush();
 
+    // Opt-in regression-test pressure: QEMU has no Wi-Fi/BLE allocations and
+    // otherwise misses OOMs seen on hardware with an unconnected scale.
+    // option_env! also makes Cargo rebuild when this test-only setting changes.
+    let mut test_heap_reservation = Vec::new();
+    if let Some(limit) = option_env!("QEMU_TEST_FREE_HEAP") {
+        let limit: usize = limit.parse().expect("QEMU_TEST_FREE_HEAP must be bytes");
+        assert!(limit >= 16 * 1024, "QEMU test heap limit is too small");
+        while unsafe { esp_idf_svc::sys::esp_get_free_heap_size() } as usize > limit + 1024 {
+            test_heap_reservation.push(vec![0u8; 1024]);
+        }
+        println!(
+            "[qemu] test heap pressure: free={}B (target={}B)",
+            unsafe { esp_idf_svc::sys::esp_get_free_heap_size() },
+            limit
+        );
+    }
+
     let start = openbarista::util::uptime_secs();
     loop {
         // Synthetic but plausible shot profile: boiler warming to ~93 C, one

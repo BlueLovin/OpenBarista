@@ -1356,10 +1356,15 @@ pub fn start_station_http_server(
 
         match shot {
             Some(s) => {
-                let payload = serde_json::to_string(&s).unwrap_or_else(|_| "{}".to_owned());
+                // Do not allocate the full JSON response: even a 30 s shot
+                // without scale data can need a 16 KB String growth on a
+                // device with only ~16 KB free after Wi-Fi/BLE startup.
                 let headers = response_headers("application/json; charset=utf-8", "no-store");
-                req.into_response(200, Some("OK"), &headers)?
-                    .write_all(payload.as_bytes())?;
+                let response = req.into_response(200, Some("OK"), &headers)?;
+                let mut sink = openbarista::util::ChunkWriter::new(response, 1024);
+                s.write_json(&mut sink)?;
+                // A disconnected client is not a reason to send a second
+                // (500) response; ChunkWriter deliberately absorbs I/O errors.
             }
             None => {
                 let headers = response_headers("application/json; charset=utf-8", "no-store");
