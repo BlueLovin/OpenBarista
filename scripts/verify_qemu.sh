@@ -298,4 +298,17 @@ if [ "$OK" != 1 ]; then
   printf '        The crash path is authoritatively verified on hardware: scripts/verify_device.sh <ip> --panic.\n'
 fi
 
+# The normal Ethernet-only emulator has far more free heap than hardware.
+# Exercise saved-shot navigation at the measured no-scale Wi-Fi/BLE baseline.
+stage "saved-shot navigation with no scale and 16 KB free heap"
+[ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null || true
+wait "$QEMU_PID" 2>/dev/null || true
+QEMU_PID=""
+QEMU_TEST_FREE_HEAP=16384 bash scripts/qemu.sh build "$WORK/shot_flash.bin" "$WORK/shot_app.bin" \
+  >"$WORK/shot_build.log" 2>&1 \
+  || { tail -30 "$WORK/shot_build.log"; fail "low-memory shot build"; }
+python3 scripts/verify_shot_history.py --flash "$WORK/shot_flash.bin" --port "$((HOST_PORT + 1))" \
+  && pass "saved-shot regression (120/200 points, repeated reads, telemetry live)" \
+  || fail "saved-shot navigation under memory pressure"
+
 printf '\n\033[32mQEMU e2e + performance verification passed — merge-ready (no hardware needed).\033[0m\n'
