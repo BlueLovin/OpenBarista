@@ -1,5 +1,3 @@
-const ADC_MAX: f32 = 4095.0;
-const ADC_VREF: f32 = 3.3;
 const ZERO_PSI_VOLTAGE: f32 = 0.35;
 const MIN_PSI_TO_REPORT: f32 = 2.0;
 const FULL_SCALE_VOLTAGE: f32 = 4.5;
@@ -15,8 +13,10 @@ const FLOW_MAX_GPS: f32 = 12.0;
 const RTD_A: f32 = 3.9083e-3;
 const RTD_B: f32 = -5.775e-7;
 
-pub fn voltage_from_raw(raw: u16) -> f32 {
-    (raw as f32 / ADC_MAX) * ADC_VREF
+/// Convert the ADC driver's calibrated millivolts to sensor volts.
+/// The current hardware is directly connected (no resistor divider).
+pub fn voltage_from_millivolts(millivolts: u16) -> f32 {
+    f32::from(millivolts) / 1000.0
 }
 
 pub fn psi_from_voltage(volts: f32) -> f32 {
@@ -176,7 +176,7 @@ pub fn temperature_c_from_raw(raw_code: u16, ref_resistor: f32, nominal_resistan
 mod tests {
     use super::{
         bar_from_psi, psi_from_voltage, sanitize_signed_weight_g, sanitize_weight_g,
-        temperature_c_from_raw, voltage_from_raw, FlowEstimator, FULL_SCALE_PSI,
+        temperature_c_from_raw, voltage_from_millivolts, FlowEstimator, FULL_SCALE_PSI,
         FULL_SCALE_VOLTAGE,
     };
 
@@ -232,10 +232,20 @@ mod tests {
     }
 
     #[test]
-    fn raw_adc_voltage_matches_arduino_formula() {
-        approx_eq(voltage_from_raw(0), 0.0, 1e-6);
-        approx_eq(voltage_from_raw(2048), 2048.0 / 4095.0 * 3.3, 1e-6);
-        approx_eq(voltage_from_raw(4095), 3.3, 1e-6);
+    fn calibrated_adc_millivolts_convert_to_volts_without_raw_scaling() {
+        approx_eq(voltage_from_millivolts(0), 0.0, 1e-6);
+        approx_eq(voltage_from_millivolts(350), 0.35, 1e-6);
+        approx_eq(voltage_from_millivolts(2425), 2.425, 1e-6);
+    }
+
+    #[test]
+    fn direct_wired_pressure_uses_calibrated_voltage_without_divider_gain() {
+        approx_eq(psi_from_voltage(voltage_from_millivolts(350)), 0.0, 1e-6);
+        let psi = psi_from_voltage(voltage_from_millivolts(2425));
+        approx_eq(psi, 125.0, 1e-3);
+        approx_eq(bar_from_psi(psi), 8.61845, 1e-4);
+        // Below-zero readings still use the existing pressure deadband.
+        approx_eq(psi_from_voltage(voltage_from_millivolts(300)), 0.0, 1e-6);
     }
 
     #[test]

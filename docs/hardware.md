@@ -39,16 +39,28 @@ The MAX31865 converts the PT100's resistance into a digital value over SPI. Open
 
 | Component | Notes | Approx. Cost |
 |---|---|---|
-| **0–200 PSI pressure transducer** | Analog output (0.5–4.5 V typical). 1/8" NPT or BSP thread to match your machine's plumbing. Must be food-safe / rated for hot water. | ~$10–25 |
-| **Voltage divider (if needed)** | ESP32 ADC pins are **3.3 V max**. If your transducer outputs above 3.3 V at operating pressure, you need a resistor divider to scale it down. See the [wiring guide]({{ site.baseurl }}/wiring/) for details. | ~$0.50 |
+| **0–250 PSI pressure transducer** | Current firmware assumes 0.35 V at zero pressure and 4.5 V at 250 PSI; confirm your sensor's actual transfer function. 1/8" NPT or BSP thread to match your machine's plumbing. Must be food-safe / rated for hot water. | ~$10–25 |
+| **Voltage divider (if needed)** | The sensor's maximum possible output must stay within ESP32 input limits, not just its output at normal brew pressure. A divider requires matching firmware compensation. See the [wiring guide]({{ site.baseurl }}/wiring/) for details. | ~$0.50 |
 
-The transducer connects to GPIO34 (ADC1). OpenBarista's conversion model:
+The transducer connects to GPIO34 (ADC1). For the current direct connection
+(**no resistor divider**), OpenBarista's conversion model is:
 
-- Raw ADC → voltage: `raw / 4095 × 3.3`
-- Voltage → PSI: linear scale from 0.35 V (zero) to 4.5 V (200 PSI)
-- PSI → bar: `× 0.0689476`
+- Raw ADC → millivolts: ESP-IDF line-fitting conversion for the configured attenuation and resolution, using factory eFuse calibration when available.
+- Millivolts → sensor voltage: `millivolts / 1000` (no divider multiplier).
+- Voltage → PSI: `(voltage − 0.35) / (4.5 − 0.35) × 250`, with the existing low-pressure deadband.
+- PSI → bar: `× 0.0689476`.
 
-**⚠️ Important:** Never drive an ESP32 ADC pin above 3.3 V. Use a voltage divider or ensure your transducer stays within range at maximum operating pressure.
+Older chips without factory ADC calibration use IDF's nominal **1100 mV Vref**
+fallback and log a warning: their voltage readings remain estimates. Factory ADC
+calibration needs no user tools, but it does not calibrate the pressure sensor or
+verify the assumed 0.35–4.5 V / 250 PSI transfer function. A known pressure
+reference is still needed to verify overall accuracy.
+
+This conversion cannot recover readings after ADC saturation and provides **no
+overvoltage protection**. If a divider is installed later, its ratio must also be
+accounted for in firmware before pressure readings are valid.
+
+**⚠️ Important:** Never drive an ESP32 ADC pin above its permitted input voltage. A sensor capable of 4.5 V output needs input scaling/protection, even if normal brew pressure produces a lower voltage.
 
 ---
 

@@ -69,37 +69,40 @@ OpenBarista uses **SPI Mode 1** at **1 MHz**:
 
 ### Voltage Divider (if needed)
 
-Many 0–200 PSI transducers output **0.5–4.5 V**. The ESP32 ADC is only safe up to **3.3 V**.
+Many pressure transducers output **0.5–4.5 V**. The ESP32 input is not 5 V tolerant.
 
-If your transducer can output above 3.3 V at your operating pressure range, add a voltage divider:
+If your transducer's maximum possible output exceeds the ESP32 input limits,
+scale it down with a suitably sized divider; normal brew pressure alone is not
+a safe basis for omitting one:
 
 ![Voltage divider circuit](images/voltage_divider.png)
 
-This divides the signal by 3 (ratio: R2 / (R1 + R2) = 2/3), bringing 4.5 V down to 3.0 V.
+This multiplies the signal by 2/3 (ratio: R2 / (R1 + R2) = 2/3), bringing 4.5 V down to 3.0 V.
 
-**If your machine operates well below the transducer's full range** (e.g., 0–12 bar on a 0–200 PSI sensor), the output voltage at your max brew pressure may already be under 3.3 V. In that case, you can connect directly. Do the math first:
+**Firmware note:** the current pressure calculation assumes a direct connection
+with no divider. Installing this divider requires multiplying the measured ADC
+voltage by 3/2 before converting to pressure; otherwise readings will be too low.
+
+Current firmware assumes a **250 PSI** sensor with 0.35 V at zero pressure and
+4.5 V at full scale (confirm these against your sensor's specification):
 
 ```
-voltage = 0.35 + (pressure_psi / 200) × (4.5 − 0.35)
-```
-
-At 12 bar (~174 PSI):
-```
-voltage = 0.35 + (174/200) × 4.15 ≈ 3.96 V   ← too high, use a divider
-```
-
-At 9 bar (~130 PSI):
-```
-voltage = 0.35 + (130/200) × 4.15 ≈ 3.05 V   ← safe for direct connection
+voltage = 0.35 + (pressure_psi / 250) × (4.5 − 0.35)
 ```
 
-**⚠️ When in doubt, use the voltage divider. Exceeding 3.3 V will damage the ESP32.**
+That predicts about 2.52 V at 9 bar and 3.24 V at 12 bar, but **4.5 V at full
+scale**, which is outside the ESP32 input limits. These calculations do not
+establish accuracy near the ADC's upper range or protect against overvoltage.
+
+**⚠️ ADC calibration is not overvoltage protection. Never feed a 4.5 V sensor
+output directly into GPIO34.**
 
 ### ADC Configuration
 
 - Pin: GPIO34 (ADC1, read-only pin — no internal pull-up)
-- Attenuation: 12 dB (full 0–3.3 V range)
+- Attenuation: 12 dB (not overvoltage protection or a precision 0–3.3 V range)
 - Resolution: 12-bit (0–4095 counts)
+- Voltage conversion: ESP-IDF line fitting with factory eFuse calibration when available; nominal 1100 mV Vref fallback otherwise (logged as an estimate). See [Hardware & Components]({{ site.baseurl }}/hardware/) for the pressure model and limitations.
 
 ---
 
