@@ -21,7 +21,7 @@
 ## Hardware & Sensors
 - **Temperature**: PT100 RTD via MAX31865 (SPI). CS:5, SCLK:18, MOSI:23, MISO:19.
 - **Pressure**: Analog transducer on ADC1 (GPIO34) with 12dB attenuation.
-- **Conversion**: `raw / 4095.0 * 3.3` -> `(V - 0.35V) / (4.5V - 0.35V) * 250 PSI` (1 PSI = 0.0689476 bar).
+- **Conversion**: ESP-IDF line-fitting ADC conversion (factory eFuse calibration, nominal 1100 mV Vref fallback) -> millivolts / 1000 -> `(V - 0.5V) / (4.5V - 0.5V) * 200 PSI` (1 PSI = 0.0689476 bar). Confirmed sensor: 5 V supply, 0.5–4.5 V output, 200 PSI full scale. Current wiring has no divider; ADC calibration is not overvoltage protection.
 - **Gotcha**: Wi-Fi credential updates trigger a device reboot.
 
 ## UI & Mocking

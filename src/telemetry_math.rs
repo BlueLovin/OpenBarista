@@ -1,7 +1,8 @@
-const ZERO_PSI_VOLTAGE: f32 = 0.35;
+// Confirmed sensor: 5 V supply, 0.5–4.5 V output for 0–200 PSI.
+const ZERO_PSI_VOLTAGE: f32 = 0.5;
 const MIN_PSI_TO_REPORT: f32 = 2.0;
 const FULL_SCALE_VOLTAGE: f32 = 4.5;
-const FULL_SCALE_PSI: f32 = 250.0;
+const FULL_SCALE_PSI: f32 = 200.0;
 const PSI_TO_BAR: f32 = 0.068_947_6;
 const FLOW_EMA_ALPHA: f32 = 0.34;
 const FLOW_DECAY_ALPHA: f32 = 0.62;
@@ -176,8 +177,7 @@ pub fn temperature_c_from_raw(raw_code: u16, ref_resistor: f32, nominal_resistan
 mod tests {
     use super::{
         bar_from_psi, psi_from_voltage, sanitize_signed_weight_g, sanitize_weight_g,
-        temperature_c_from_raw, voltage_from_millivolts, FlowEstimator, FULL_SCALE_PSI,
-        FULL_SCALE_VOLTAGE,
+        temperature_c_from_raw, voltage_from_millivolts, FlowEstimator,
     };
 
     const REF_RESISTOR: f32 = 430.0;
@@ -214,7 +214,14 @@ mod tests {
     #[test]
     fn pressure_clamps_below_zero_point() {
         approx_eq(psi_from_voltage(0.0), 0.0, 1e-6);
-        approx_eq(psi_from_voltage(0.35), 0.0, 1e-6);
+        approx_eq(psi_from_voltage(0.49), 0.0, 1e-6);
+        approx_eq(psi_from_voltage(0.5), 0.0, 1e-6);
+    }
+
+    #[test]
+    fn pressure_preserves_two_psi_deadband_with_200_psi_sensor() {
+        approx_eq(psi_from_voltage(0.53), 0.0, 1e-6);
+        approx_eq(psi_from_voltage(0.55), 2.5, 1e-4);
     }
 
     #[test]
@@ -225,27 +232,30 @@ mod tests {
     }
 
     #[test]
-    fn pressure_maps_full_scale_voltage_to_full_scale_psi() {
-        approx_eq(psi_from_voltage(FULL_SCALE_VOLTAGE), FULL_SCALE_PSI, 1e-3);
-        // Hard-coded expected value to catch regressions in PSI_TO_BAR: 250 PSI ≈ 17.2369 bar
-        approx_eq(bar_from_psi(FULL_SCALE_PSI), 17.2369, 1e-3);
+    fn pressure_matches_confirmed_200_psi_sensor_transfer_function() {
+        // Literal datasheet values catch incorrect zero/full-scale constants.
+        approx_eq(psi_from_voltage(0.5), 0.0, 1e-6);
+        approx_eq(psi_from_voltage(2.5), 100.0, 1e-3);
+        approx_eq(psi_from_voltage(4.5), 200.0, 1e-3);
+        // Full-scale voltage is a math test, NOT a permitted GPIO input.
+        approx_eq(bar_from_psi(200.0), 13.78952, 1e-4);
     }
 
     #[test]
     fn calibrated_adc_millivolts_convert_to_volts_without_raw_scaling() {
         approx_eq(voltage_from_millivolts(0), 0.0, 1e-6);
-        approx_eq(voltage_from_millivolts(350), 0.35, 1e-6);
-        approx_eq(voltage_from_millivolts(2425), 2.425, 1e-6);
+        approx_eq(voltage_from_millivolts(500), 0.5, 1e-6);
+        approx_eq(voltage_from_millivolts(2500), 2.5, 1e-6);
     }
 
     #[test]
     fn direct_wired_pressure_uses_calibrated_voltage_without_divider_gain() {
-        approx_eq(psi_from_voltage(voltage_from_millivolts(350)), 0.0, 1e-6);
-        let psi = psi_from_voltage(voltage_from_millivolts(2425));
-        approx_eq(psi, 125.0, 1e-3);
-        approx_eq(bar_from_psi(psi), 8.61845, 1e-4);
-        // Below-zero readings still use the existing pressure deadband.
-        approx_eq(psi_from_voltage(voltage_from_millivolts(300)), 0.0, 1e-6);
+        approx_eq(psi_from_voltage(voltage_from_millivolts(500)), 0.0, 1e-6);
+        let psi = psi_from_voltage(voltage_from_millivolts(2500));
+        approx_eq(psi, 100.0, 1e-3);
+        approx_eq(bar_from_psi(psi), 6.89476, 1e-4);
+        // The observed ~498 mV idle signal must not appear as ~0.6 bar.
+        approx_eq(psi_from_voltage(voltage_from_millivolts(498)), 0.0, 1e-6);
     }
 
     #[test]

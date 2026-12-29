@@ -83,16 +83,17 @@ This multiplies the signal by 2/3 (ratio: R2 / (R1 + R2) = 2/3), bringing 4.5 V 
 with no divider. Installing this divider requires multiplying the measured ADC
 voltage by 3/2 before converting to pressure; otherwise readings will be too low.
 
-Current firmware assumes a **250 PSI** sensor with 0.35 V at zero pressure and
-4.5 V at full scale (confirm these against your sensor's specification):
+The confirmed installed sensor uses a **5 V supply** and outputs **0.5–4.5 V**
+for **0–200 PSI**. Firmware uses that nominal transfer function:
 
 ```
-voltage = 0.35 + (pressure_psi / 250) × (4.5 − 0.35)
+voltage = 0.5 + (pressure_psi / 200) × (4.5 − 0.5)
 ```
 
-That predicts about 2.52 V at 9 bar and 3.24 V at 12 bar, but **4.5 V at full
-scale**, which is outside the ESP32 input limits. These calculations do not
-establish accuracy near the ADC's upper range or protect against overvoltage.
+That predicts about 3.11 V at 9 bar, **3.98 V at 12 bar**, and **4.5 V at full
+scale**. The latter two are outside the ESP32 input limits. These calculations
+do not establish accuracy near the ADC's upper range or protect against
+overvoltage.
 
 **⚠️ ADC calibration is not overvoltage protection. Never feed a 4.5 V sensor
 output directly into GPIO34.**
