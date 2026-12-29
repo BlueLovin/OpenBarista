@@ -267,7 +267,8 @@ fn run_hardware(
         pins.gpio34,
         &pressure_sensor_adc_config,
     )?;
-    let mut pressure_sensor = PressureSensor::new(pressure_sensor_channel);
+    let mut pressure_sensor =
+        PressureSensor::new(pressure_sensor_channel, &pressure_sensor_adc_config)?;
 
     let mut applied_temperature_offset_c = wifi_runtime.temperature_offset_c();
     temperature_sensor.set_calibration_offset_c(applied_temperature_offset_c);
